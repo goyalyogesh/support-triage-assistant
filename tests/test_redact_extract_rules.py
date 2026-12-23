@@ -303,10 +303,23 @@ def test_password_with_slash_and_dotless_host_is_redacted(text):
     assert "[REDACTED_URL_USERINFO]@" in out
 
 
-@pytest.mark.parametrize("text", ["see https://host:8080/users/a@b.example", "http://localhost:8000/v1/x"])
-def test_host_port_paths_are_not_userinfo(text):
-    out, counts = redact(text)
-    assert "url_userinfo" not in counts
+def test_host_port_path_without_at_is_kept():
+    text = "http://localhost:8000/v1/x"
+    assert redact(text) == (text, {})
+
+
+@pytest.mark.parametrize("text", ["postgres://admin@corp:pa/ss@db", "postgres://admin:1234/s3cret@db",
+                                  "https://host:8080/users/a@b.example", "x://u:" + "p" * 600 + "/q@db",
+                                  "amqp://u:p/a@b/c@rabbit"])
+def test_everything_before_the_last_at_in_the_run_is_removed(text):
+    out, _ = redact(text)
+    assert out.split("[REDACTED_URL_USERINFO]@")[1].count("@") == 0
+    for frag in ("admin", "pa/ss", "s3cret", "users/a", "ppppp", "p/a"):
+        assert frag not in out
+
+
+def test_backstop_flags_a_second_at_after_the_placeholder():
+    assert "url_userinfo" in find_secrets("x://[REDACTED_URL_USERINFO]@corp:pw@db")
 
 
 def test_password_starting_with_slash_is_redacted():
