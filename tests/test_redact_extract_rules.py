@@ -114,10 +114,18 @@ def test_whole_secret_is_removed_not_just_a_prefix(text, body):
     assert body not in out, out
 
 
-def test_unremovable_fragment_fails_closed():
-    """A mangled key header can't be safely bounded: refuse instead of sending part of a key."""
+def test_damaged_key_header_never_leaks_the_body():
+    """A mangled header is either redacted to the end of the text or refused, never partly sent."""
+    try:
+        out, _ = redact("----BEGIN PRIVATE KEY----- (dashes damaged)\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC")
+    except RedactionError:
+        return
+    assert "MIIEvQIBADAN" not in out
+
+
+def test_key_marker_outside_a_key_block_fails_closed():
     with pytest.raises(RedactionError):
-        redact("----BEGIN PRIVATE KEY----- (dashes damaged)\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC")
+        redact("my PRIVATE KEY is MIIEvQIBADANBgkqhkiG9w0BAQEFAASC")
 
 
 def test_max_tokens_and_token_counts_are_not_secrets():
@@ -268,7 +276,7 @@ def test_long_email_local_part_is_removed_entirely():
                                   "proxy -xhttp://u:p@h:8080", "http://a@b:c@host/"])
 def test_url_userinfo_without_colon_or_with_backslash_or_at(text):
     out, _ = redact(text)
-    assert "[REDACTED_URL_USERINFO]@" in out
+    assert "[REDACTED_URL_USERINFO]" in out   # may merge with an overlapping email span (over-redaction)
     for frag in ("ghtoken123abc", "pw\\x", "u:p", "b:c"):
         assert frag not in out
 
@@ -313,7 +321,7 @@ def test_host_port_path_without_at_is_kept():
                                   "amqp://u:p/a@b/c@rabbit"])
 def test_everything_before_the_last_at_in_the_run_is_removed(text):
     out, _ = redact(text)
-    assert out.split("[REDACTED_URL_USERINFO]@")[1].count("@") == 0
+    assert "@" not in out.split("[REDACTED_URL_USERINFO]")[-1].removeprefix("@")
     for frag in ("admin", "pa/ss", "s3cret", "users/a", "ppppp", "p/a"):
         assert frag not in out
 
@@ -377,3 +385,25 @@ def test_url_credentials_and_secret_name_in_one_run():
 def test_line_wrapped_bearer_and_basic_after_secret_name(text, secret):
     out, _ = redact(text)
     assert secret not in out
+
+
+def test_nested_secret_names():
+    out, _ = redact("credentials: password:\n  hunter2\nnext line ok")
+    assert "hunter2" not in out and "next line ok" in out
+
+
+@pytest.mark.parametrize("header", ["----BEGIN RSA PRIVATE KEY----", "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+                                    "-----BEGIN  RSA PRIVATE KEY-----"])
+def test_damaged_or_pgp_key_header_after_a_name_never_leaks_the_body(header):
+    text = f"private_key: {header}\nMIIBshort\nQ1w2E3r4\n"
+    try:
+        out, _ = redact(text)
+    except RedactionError:
+        return
+    assert "MIIBshort" not in out and "Q1w2E3r4" not in out
+
+
+def test_basic_auth_with_a_jwt_is_removed_whole():
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlX2hlcmU"
+    out, _ = redact(f"Authorization: Basic {jwt}")
+    assert "eyJzdWIiOiIxMjM0NTY3ODkwIn0" not in out and "c2lnbmF0dXJl" not in out

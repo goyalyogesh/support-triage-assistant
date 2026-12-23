@@ -216,12 +216,12 @@ def test_api_rejects_unredactable_ticket_without_calling_model():
     from fastapi.testclient import TestClient
     from triage.api import app
     r = TestClient(app, base_url="http://127.0.0.1:8770").post(
-        "/api/triage", json={"text": "----BEGIN PRIVATE KEY----- broken\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC"})
+        "/api/triage", json={"text": "my PRIVATE KEY (no header) MIIEvQIBADANBgkqhkiG9w0BAQEFAASC"})
     assert r.status_code == 422
 
 
 def test_batch_withholds_unredactable_ticket():
-    results, _ = triage_batch([("1", QUOTA), ("2", "----BEGIN PRIVATE KEY----- broken\nabc")], LLM(FakeBackend()), workers=1)
+    results, _ = triage_batch([("1", QUOTA), ("2", "pasted PRIVATE KEY without header: abc")], LLM(FakeBackend()), workers=1)
     assert results[1].needs_review and "withheld" in results[1].redacted_text
 
 

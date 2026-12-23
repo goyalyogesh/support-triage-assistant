@@ -8,6 +8,7 @@ Three layers, all fail closed:
 """
 from __future__ import annotations
 
+import bisect
 import re
 
 # One shared list of secret-looking field names, so the redactor and the backstop can't drift apart.
@@ -20,10 +21,15 @@ SECRET_NAMES = (r"api[-_]?key|access[-_]?key|secret[a-z0-9_-]{0,40}|private[-_]?
 # Whitespace (newlines included) is bounded, so "password:\n  value" and wide alignment are covered.
 _ASSIGN = rf"(?:{SECRET_NAMES})\\*[\"']?\s{{0,200}}[:=]\s{{0,200}}"
 
-SECRET_VALUE = re.compile(rf"(?im)({_ASSIGN})(?!\s{{0,200}}\[REDACTED_[A-Z_]{{1,30}}\][ \t]*$)[^\r\n]+")
+# Zero-width, so assignments nested inside another's value ("credentials: password:\n  x") are all found.
+# Each attempt is bounded (names <= ~50 chars, whitespace <= 200), so scanning every position stays linear.
+ASSIGN_AT = re.compile(rf"(?i)(?=({_ASSIGN}))")
+PLACEHOLDER_LINE = re.compile(r"\[REDACTED_[A-Z_]{1,30}\][ \t]*")   # already redacted: leave as is
 
 PATTERNS: list[tuple[str, re.Pattern, int]] = [
-    ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"), 0),
+    # Lenient about dashes and suffixes (PGP "PRIVATE KEY BLOCK"); a missing END removes to the end of the text.
+    ("private_key", re.compile(r"(?<!-)-{3,}[ \t]?BEGIN[A-Z ]{0,40}PRIVATE KEY[A-Z ]{0,20}-{3,}[\s\S]*?"
+                               r"(?:(?<!-)-{3,}[ \t]?END[A-Z ]{0,40}PRIVATE KEY[A-Z ]{0,20}-{3,}|\Z)"), 0),
     # OpenAI keys anywhere (no \b: keys often follow a literal "\n", "%3D" or "_"). Masked forms (sk-proj-****abcd) don't match.
     ("api_key", re.compile(r"sk-(?:proj-|svcacct-|admin-)?(?=[A-Za-z0-9_-]{0,200}?[A-Za-z0-9]{8})[A-Za-z0-9_-]{20,}"), 0),
     ("github_token", re.compile(r"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{10,}"), 0),
@@ -31,10 +37,9 @@ PATTERNS: list[tuple[str, re.Pattern, int]] = [
     ("jwt", re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"), 0),
     ("aws_key", re.compile(r"AKIA[0-9A-Z]{12,}"), 0),
     ("bearer", re.compile(r"(?i)(bearer\s+)(?!\[REDACTED)[A-Za-z0-9._~+/=-]{12,}"), 1),
-    ("basic_auth", re.compile(r"(?i)(basic\s+)(?!\[REDACTED)[A-Za-z0-9+/]{12,}={0,2}"), 1),
-    # name=value / name: value -> redact to the END OF THE LINE. Over-redaction is fine; parsing quotes isn't worth the risk.
-    # Skipped only when the whole rest of the line is already a single placeholder.
-    ("secret_value", SECRET_VALUE, 1),
+    # Whole non-whitespace token, so a JWT or other token after "Basic" isn't split.
+    ("basic_auth", re.compile(r"(?i)(basic\s+)(?!\[REDACTED)[A-Za-z0-9+/._~=-]{12,}"), 1),
+    # name=value / name: value is handled by _assignment_spans: redact to the END OF THE LINE.
     # The lookbehind allows one start per run, so the unbounded local part stays linear and is consumed whole.
     ("email", re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}\b"), 0),
     ("phone", re.compile(r"(?<![\w-])(?:\+?1[ .-]?)?\(?\d{3}\)?[ .-]\d{3}[ .-]\d{4}(?![\w-])"), 0),
@@ -59,14 +64,13 @@ BACKSTOP: list[tuple[str, re.Pattern]] = [
     ("private_key", re.compile(r"PRIVATE KEY")),
     ("bearer", re.compile(r"(?i)bearer\s+(?!\[REDACTED)[A-Za-z0-9._~+/=-]{12,}")),
     ("basic_auth", re.compile(r"(?i)\bbasic\s+(?!\[REDACTED)[A-Za-z0-9+/]{12,}")),
-    # On a secret assignment line, anything but one lone placeholder counts as a leak.
-    # Independent of the redactor's parser: slashes, then a bounded run with no '/', whitespace or '@', then '@'.
     # Independent of the redactor: an '@' after a separator, unless the run starts with the placeholder
     # (bounded, and (?![\\/]) stops backtracking inside slash runs) ...
     ("url_userinfo", re.compile(r":[\\/]+(?![\\/])(?!\[REDACTED_URL_USERINFO\]@)[^\s@]{1,1024}@")),
     # ... or a second '@' later in the same run as the placeholder.
     ("url_userinfo", re.compile(r"[\\/]{2}(?![\\/])(?!\[REDACTED_URL_USERINFO\]@)[^\s@]{1,1024}@")),
     ("url_userinfo", re.compile(r"\[REDACTED_URL_USERINFO\]@[^\s@]{0,1024}@")),
+    # On a secret assignment line, anything but one lone placeholder counts as a leak.
     ("secret_value", re.compile(rf"(?im){_ASSIGN}(?!\s{{0,200}}\[REDACTED_[A-Z_]{{1,30}}\][ \t]*$)[^\s]")),
     ("email", re.compile(r"[A-Za-z0-9._%+-]@[A-Za-z0-9-]{1,63}\.")),
 ]
@@ -132,16 +136,30 @@ def _userinfo_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
-# Marker-based rules: each needs a marker (a name, "BEGIN", "Bearer", "://") that another rule could
-# destroy. So all of them find spans on the ORIGINAL text and the union is redacted in one go.
-MARKER_KINDS = ("private_key", "bearer", "basic_auth", "secret_value")
+def _assignment_spans(text: str) -> list[tuple[int, int]]:
+    """Value of every secret assignment, from after "name: " to the end of the line the value starts on."""
+    line_ends = [m.start() for m in re.finditer(r"[\r\n]", text)]
+    spans = []
+    for m in ASSIGN_AT.finditer(text):
+        start = m.end(1)
+        k = bisect.bisect_left(line_ends, start)
+        end = line_ends[k] if k < len(line_ends) else len(text)
+        if end > start and not PLACEHOLDER_LINE.fullmatch(text, start, end):
+            spans.append((start, end))
+    return spans
 
 
-def _marker_pass(text: str, counts: dict[str, int]) -> str:
+def _union_pass(text: str, counts: dict[str, int]) -> str:
+    """Every rule finds its spans on the ORIGINAL text and the merged union is redacted at once, so no rule
+    can destroy a marker (a name, "BEGIN", "Bearer", "://", a token prefix) that another rule needs."""
     spans: list[tuple[int, int, str]] = []
     for kind, pat, keep in PATTERNS:
-        if kind in MARKER_KINDS:
-            spans += [(m.end(keep) if keep else m.start(), m.end(), kind) for m in pat.finditer(text)]
+        spans += [(m.end(keep) if keep else m.start(), m.end(), kind) for m in pat.finditer(text)]
+    key_spans = [(a, b) for a, b, k in spans if k == "private_key"]
+    for m in re.finditer(r"PRIVATE KEY", text):
+        if not any(a <= m.start() < b for a, b in key_spans):
+            raise RedactionError("could not fully redact: ['private_key'] (key marker outside a key block)")
+    spans += [(a, b, "secret_value") for a, b in _assignment_spans(text)]
     spans += [(a, b, "url_userinfo") for a, b in _userinfo_spans(text) if text[a:b] != USERINFO_DONE]
     merged: list[list] = []
     for a, b, kind in sorted(spans):
@@ -161,10 +179,7 @@ def _marker_pass(text: str, counts: dict[str, int]) -> str:
 
 def redact(text: str) -> tuple[str, dict[str, int]]:
     counts: dict[str, int] = {}
-    text = _marker_pass(text, counts)
-    for kind, pat, keep in PATTERNS:
-        if kind not in MARKER_KINDS:
-            text = _apply(text, counts, kind, pat, keep)
+    text = _union_pass(text, counts)
     for kind, pat in SECOND_PASS:
         text = _apply(text, counts, kind, pat)
     text = _high_entropy(text, counts)
