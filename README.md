@@ -2,7 +2,7 @@
 
 Paste an OpenAI API support ticket: an error message, stack trace, curl output or an upset customer's email. You get back a diagnosis, the fix steps and a draft reply, ready for a support engineer to review and send.
 
-1. **Secrets are removed** (API keys, bearer tokens, emails, phone numbers) before anything reaches a model.
+1. **Secrets are removed** (API keys, bearer and basic auth tokens, private keys, passwords, credentials in links, emails, phone numbers) before anything reaches a model. If anything secret-like survives, the ticket is withheld.
 2. **Hard facts are pulled out** with plain regex: HTTP status, error `type`/`code`, request ids, model, SDK, timestamps.
 3. **The problem is classified** into one of 12 categories, with confidence and quotes from the ticket as evidence.
 4. **A reply is drafted** whose fix steps come *only* from written runbooks, each step cited by id.
@@ -90,6 +90,11 @@ The backend now re-resolves the CLI, and runs each call isolated: its own system
 hooks or user settings. That cut a call to ~8k tokens and halved latency.
 
 Full report, with per-category numbers and every mistake: [evals/REPORT.md](evals/REPORT.md).
+
+**Since this run:** the redaction layer was hardened over several rounds of security review (see
+[Secrets](#design-decisions) below). On the labeled set, it removes exactly the same secrets as before, and the
+grounding checks raise no false alarms on the 122 stored real-model replies from this run. A full re-run has not
+been done yet.
 
 ---
 
@@ -187,7 +192,8 @@ class (`src/triage/llm/claude_cli.py`). An OpenAI or Anthropic API backend only 
 
 ```
 src/triage/
-  redact.py      secrets out, before anything else (keys, bearer tokens, AWS keys, emails, phones)
+  redact.py      secrets out, before anything else: one union of spans found on the original text, then
+                 an entropy pass, then a detection-only gate that withholds the ticket if anything is left
   extract.py     regex signals: status, error type/code, exception, request ids, models, SDK, language, timestamps
   rules.py       high-precision rules; deliberately none for ambiguous messages
   runbooks.py    loads runbooks/*.md (YAML front matter + numbered step ids) and renders them for the prompt
@@ -240,11 +246,26 @@ ticket could plant a phishing link in a draft that looks official. The cost: whe
 the first draft that repeats it fails the check, and the retry rephrases it ("your gateway"). That's a deliberate trade-off.
 
 **Secrets: three layers, failing closed.**
-1. Precise patterns remove known secret formats.
-2. A second pass catches anything long and random-looking, with no secret name needed (OpenAI ids like `req_…` are kept).
-3. A detection-only gate runs last. If anything secret-like is still recognisable, such as a private-key fragment, the ticket is withheld and the model is never called.
+1. **One union pass on the original text.** Every rule searches the untouched ticket: API keys, GitHub/Slack tokens, JWTs,
+   AWS keys, private-key blocks (PEM, PGP, damaged headers), `Bearer`/`Basic` values, emails, phones, values after names
+   like `password` or `client_secret` (to the end of the line, even on the next line or after `"key" :`), and credentials
+   in links (`https://user:pass@host`, `//user:pass@host`, glued or odd schemes). All the spans found are merged and
+   removed in one step, so no rule can hide a secret from another by redacting first.
+2. **A second pass** catches anything long and random-looking, with no secret name needed (OpenAI ids like `req_…` and
+   API paths are kept).
+3. **A detection-only gate runs last.** If anything secret-like is still recognisable, such as `PRIVATE KEY` outside a
+   key block or an `@` left in a link's login part, the ticket is withheld and the model is never called.
 
-Values after names like `password` or `client_secret` are redacted to the end of the line. Over-redacting is acceptable; leaking isn't.
+Over-redacting is acceptable; leaking isn't. For example, an email inside a link's login part takes the host with it.
+
+**Regexes that can't be slowed down.** Ticket text is attacker-controlled, so every pattern is bounded or uses a single
+character class, and link credentials are found by a linear scan instead of a regex. Tests time adversarial inputs at
+the API's maximum ticket size (20,000 characters, such as `secret` repeated, runs of `-` or `/`); the worst case is about 0.2 s.
+
+**Lessons from the security reviews.** Running rules one after another kept opening gaps: whichever ran first could
+hide part of a secret from the next (a link scan splitting a password, `Basic` cutting a JWT in half). Finding every span
+on the original text and redacting their union removed the ordering problem as a class. A pattern that *detects* a
+secret by its prefix must never be used to *redact* it, because that leaves the body behind.
 
 **Incidents are a queue-level signal.** One ticket can't tell an outage from a blip; a cluster can.
 
@@ -315,10 +336,12 @@ Short answers to practise. In an interview, expand each with a concrete example 
 **Safety and security**
 
 12. **How do you handle secrets customers paste in tickets?**
-    Three layers, all failing closed. (1) Precise redaction patterns. (2) A looser second pass, where every pattern consumes the *whole* secret, never just a prefix. (3) A detection-only gate: if any fragment is still recognisable, for example a damaged private-key header, the ticket is withheld and nothing reaches the model. Every model-written field is then checked for secrets, and the engineer is reminded to have the customer rotate the key. A lesson from review: a pattern that *detects* a secret by its prefix must never be used to *redact* it, because that leaves the body behind.
-13. **What about prompt injection in tickets?**
+    Three layers, all failing closed. (1) Every rule finds its spans on the original text, and the union is redacted in one step, so rules can't interfere with each other. (2) An entropy pass for long random-looking tokens. (3) A detection-only gate: if any fragment is still recognisable, for example `PRIVATE KEY` outside a key block, the ticket is withheld and nothing reaches the model. Every model-written field is then checked for secrets, and the engineer is reminded to have the customer rotate the key. A lesson from review: a pattern that *detects* a secret by its prefix must never be used to *redact* it, because that leaves the body behind.
+13. **What did repeated security reviews teach you?**
+    Most bugs came from two sources. First, *pass ordering*: when rules ran one after another, the first could split a secret so the next missed it. Redacting the union of spans found on the original text fixed that as a class, not case by case. Second, *ReDoS*: a secret-name pattern hung for minutes on `secret` repeated a few thousand times. Every regex is now bounded, link credentials use a linear scan, and adversarial inputs at the maximum ticket size are timed in tests. Each finding was reproduced first, then fixed, then locked in with a regression test.
+14. **What about prompt injection in tickets?**
     The ticket is sent as data on stdin, the model has no tools, and the instructions say to ignore embedded commands. Code checks block the effects that matter, such as promises or a wrong category. Injection tickets are part of the eval set.
-14. **How is the local web UI protected?**
+15. **How is the local web UI protected?**
     - It binds to 127.0.0.1 only.
     - A Host-header allowlist blocks DNS rebinding.
     - POSTs must be same-origin and JSON, which blocks CSRF.
@@ -327,20 +350,20 @@ Short answers to practise. In an interview, expand each with a concrete example 
 
 **Evaluation**
 
-15. **How did you evaluate it, and what are the weaknesses of the eval?**
+16. **How did you evaluate it, and what are the weaknesses of the eval?**
     61 labeled synthetic tickets in realistic error formats, including look-alike traps, secrets, injection attempts and an incident cluster. The metrics are accuracy per class, the 429 split, incident recall, needs_info precision, grounding failures, leaks and promise violations, plus an LLM judge for reply quality. Weaknesses: the data is synthetic, the set is small, and an LLM judge has its own biases. Next step: a labeled sample of real (redacted) tickets, and tracking engineer overrides in production.
-16. **What was the hardest category, and why?**
+17. **What was the hardest category, and why?**
     Use the "Mistakes" table in `evals/REPORT.md`. Typically `permission` vs. `not_found`, because OpenAI uses one message for both, and transient vs. outage for a single ticket.
-17. **How would you add an OpenAI API backend?**
+18. **How would you add an OpenAI API backend?**
     Implement `raw(system, data, schema, model)` using structured outputs (`response_format` with the JSON schema, `strict: true`). Pick the model per task. Nothing else changes, and the same eval compares the backends.
 
 **Scaling it up**
 
-18. **How would this run in a real support stack (Zendesk, Intercom)?**
+19. **How would this run in a real support stack (Zendesk, Intercom)?**
     A webhook on new tickets calls `/api/triage`. The result is posted as an internal note with tags and a suggested macro. Incident clusters notify an on-call channel. Engineer edits feed back into the eval set.
-19. **What would you monitor in production?**
+20. **What would you monitor in production?**
     Category distribution over time (sudden shifts often mean incidents), override rate per category, needs_review rate, retry rate, latency and cost per ticket, and redaction hits.
-20. **What would you build next?**
+21. **What would you build next?**
     A "reproduce" helper that writes a minimal Python snippet showing the fix (for example backoff code), status-page integration, multilingual tickets, and a real-ticket eval set.
 
 ---
