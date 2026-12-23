@@ -63,6 +63,7 @@ BACKSTOP: list[tuple[str, re.Pattern]] = [
     # (bounded, and (?![\\/]) stops backtracking inside slash runs) ...
     ("url_userinfo", re.compile(r":[\\/]+(?![\\/])(?!\[REDACTED_URL_USERINFO\]@)[^\s@]{1,1024}@")),
     # ... or a second '@' later in the same run as the placeholder.
+    ("url_userinfo", re.compile(r"[\\/]{2}(?![\\/])(?!\[REDACTED_URL_USERINFO\]@)[^\s@]{1,1024}@")),
     ("url_userinfo", re.compile(r"\[REDACTED_URL_USERINFO\]@[^\s@]{0,1024}@")),
     ("secret_value", re.compile(rf"(?im){_ASSIGN}(?!\s{{0,200}}\[REDACTED_[A-Z_]{{1,30}}\][ \t]*$)[^\s]")),
     ("email", re.compile(r"[A-Za-z0-9._%+-]@[A-Za-z0-9-]{1,63}\.")),
@@ -104,7 +105,8 @@ def _high_entropy(text: str, counts: dict[str, int]) -> str:
     return TOKENISH.sub(sub, text)
 
 
-URL_SEP = re.compile(r":[\\/]+")
+# "scheme:" + slashes, or a scheme-relative "//" / "\\\\" with no scheme at all.
+URL_SEP = re.compile(r":[\\/]+|[\\/]{2,}")
 RUN = re.compile(r"\S*")
 USERINFO_DONE = "[REDACTED_URL_USERINFO]"
 

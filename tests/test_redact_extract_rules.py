@@ -325,3 +325,25 @@ def test_backstop_flags_a_second_at_after_the_placeholder():
 def test_password_starting_with_slash_is_redacted():
     out, _ = redact("u https://user:/s3cret@host")
     assert "s3cret" not in out
+
+
+@pytest.mark.parametrize("text", ["conn //admin:s3cret@db", "dsn=\\\\u:pa/ss@localhost:5432", "x //u:pa/ss@localhost:5432"])
+def test_scheme_relative_userinfo_is_redacted(text):
+    out, _ = redact(text)
+    assert "s3cret" not in out and "pa/ss" not in out
+
+
+def test_backstop_flags_scheme_relative_userinfo():
+    assert "url_userinfo" in find_secrets("//admin:s3cret@db")
+
+
+@pytest.mark.parametrize("unit", ["/", "\\", "//a", "//a@", "a//"])
+def test_scheme_relative_scans_stay_fast(unit):
+    text = (unit * (20_000 // len(unit) + 1))[:20_000]
+    start = time.perf_counter()
+    find_secrets(text)
+    try:
+        redact(text)
+    except RedactionError:
+        pass
+    assert time.perf_counter() - start < 0.2
