@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Support Triage Assistant</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1d2330; --muted:#5b6475; --line:#e2e5ea; --accent:#1f5f8b;
+          --ok:#1d7a46; --warn:#a15c00; --bad:#b3261e; }
+  * { box-sizing:border-box } body { margin:0; font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif; background:var(--bg); color:var(--ink) }
+  header { padding:14px 24px; background:var(--card); border-bottom:1px solid var(--line); display:flex; gap:16px; align-items:baseline }
+  header h1 { font-size:18px; margin:0 } header span { color:var(--muted); font-size:13px }
+  main { display:grid; grid-template-columns:minmax(320px,1fr) minmax(380px,1.3fr); gap:20px; padding:20px 24px; max-width:1400px; margin:auto }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px }
+  textarea { width:100%; font:13px/1.45 ui-monospace,Menlo,monospace; border:1px solid var(--line); border-radius:8px; padding:10px; resize:vertical }
+  #ticket { min-height:360px } #reply { min-height:240px; font-family:inherit; font-size:14px }
+  .row { display:flex; gap:8px; align-items:center; margin-top:10px; flex-wrap:wrap }
+  button { background:var(--accent); color:#fff; border:0; border-radius:8px; padding:8px 14px; font-size:14px; cursor:pointer }
+  button.ghost { background:transparent; color:var(--accent); border:1px solid var(--line) } button:disabled { opacity:.5; cursor:wait }
+  select { padding:7px; border-radius:8px; border:1px solid var(--line) }
+  .chip { display:inline-block; padding:2px 10px; border-radius:99px; font-size:13px; font-weight:600; background:#e8f0f7; color:var(--accent) }
+  .chip.billing, .chip.needs_info { background:#fff3e0; color:var(--warn) } .chip.incident, .chip.engineering { background:#fde8e7; color:var(--bad) }
+  .chip.none { background:#e6f4ec; color:var(--ok) }
+  h2 { font-size:15px; margin:16px 0 6px } h2:first-child { margin-top:0 }
+  table { border-collapse:collapse; font-size:13px; width:100% } td { padding:3px 8px 3px 0; vertical-align:top } td:first-child { color:var(--muted); width:120px }
+  ol, ul { margin:4px 0; padding-left:22px } code { font-size:12px; color:var(--muted) }
+  .alert { border-left:4px solid var(--warn); background:#fff8ec; padding:8px 12px; border-radius:6px; margin:10px 0; font-size:14px }
+  .alert.bad { border-color:var(--bad); background:#fdeeed } .muted { color:var(--muted); font-size:13px } .hidden { display:none }
+  .bar { height:6px; border-radius:3px; background:var(--line); width:120px; display:inline-block; vertical-align:middle; overflow:hidden }
+  .bar i { display:block; height:100%; background:var(--accent) }
+</style>
+</head>
+<body>
+<header><h1>Support Triage Assistant</h1><span>Draft only. A human reviews and sends every reply.</span></header>
+<main>
+  <section class="card">
+    <h2>Ticket</h2>
+    <div class="row" style="margin:0 0 8px">
+      <select id="samples" aria-label="Load a sample ticket"><option value="">Load a sample ticket…</option></select>
+    </div>
+    <textarea id="ticket" placeholder="Paste the customer's message, error, stack trace or curl output. Secrets are removed before anything is sent to the model."></textarea>
+    <div class="row"><button id="go">Triage</button><span id="status" class="muted"></span></div>
+  </section>
+
+  <section class="card" id="result">
+    <p class="muted" id="empty">The diagnosis and a draft reply will appear here.</p>
+    <div id="out" class="hidden">
+      <div class="row" style="margin:0">
+        <span class="chip" id="category"></span>
+        <span class="chip" id="escalation"></span>
+        <span class="muted">confidence</span><span class="bar"><i id="conf"></i></span><span class="muted" id="confNum"></span>
+      </div>
+      <div id="alerts"></div>
+      <h2>Root cause</h2><p id="cause" style="margin:0"></p>
+      <h2>Evidence from the ticket</h2><ul id="evidence"></ul>
+      <h2>Fix steps (from runbooks)</h2><ol id="steps"></ol>
+      <div id="qwrap"><h2>Ask the customer</h2><ul id="questions"></ul></div>
+      <h2>Draft reply</h2>
+      <textarea id="reply"></textarea>
+      <div class="row"><button class="ghost" id="copy">Copy reply</button><span class="muted" id="meta"></span></div>
+      <h2>Extracted signals</h2><table id="signals"></table>
+    </div>
+  </section>
+</main>
+<script>
+// All ticket-derived text is inserted with textContent, never innerHTML: ticket text is untrusted.
+const $ = (id) => document.getElementById(id);
+const el = (tag, text) => { const e = document.createElement(tag); e.textContent = text; return e; };
+const fill = (id, items, make) => { const n = $(id); n.replaceChildren(...items.map(make)); };
+
+fetch("/api/samples").then(r => r.json()).then(samples => {
+  for (const s of samples) { const o = el("option", s.label); o.value = s.text; $("samples").append(o); }
+});
+$("samples").onchange = (e) => { if (e.target.value) $("ticket").value = e.target.value; };
+
+$("go").onclick = async () => {
+  const text = $("ticket").value.trim();
+  if (!text) return;
+  $("go").disabled = true; $("status").textContent = "Triaging… (the model takes a few seconds)";
+  try {
+    const r = await fetch("/api/triage", { method: "POST", headers: { "Content-Type": "application/json" },
+                                           body: JSON.stringify({ text }) });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || r.statusText);
+    show(data); $("status").textContent = "";
+  } catch (err) { $("status").textContent = "Error: " + err.message; }
+  finally { $("go").disabled = false; }
+};
+
+function show(d) {
+  const o = d.out;
+  $("empty").classList.add("hidden"); $("out").classList.remove("hidden");
+  $("category").textContent = o.category;
+  $("escalation").textContent = "escalate: " + o.escalation; $("escalation").className = "chip " + o.escalation;
+  $("conf").style.width = Math.round(o.confidence * 100) + "%"; $("confNum").textContent = o.confidence.toFixed(2);
+  const alerts = [];
+  if (d.grounding_problems.length) alerts.push(["bad", "Needs review: " + d.grounding_problems.join("; ")]);
+  for (const f of d.flags) alerts.push(["", f]);
+  fill("alerts", alerts, ([cls, t]) => { const a = el("div", t); a.className = "alert " + cls; return a; });
+  $("cause").textContent = o.root_cause;
+  fill("evidence", o.evidence, (q) => el("li", "“" + q + "”"));
+  fill("steps", o.fix_steps, (s) => { const li = el("li", s.text + " "); li.append(el("code", s.step_id)); return li; });
+  $("qwrap").classList.toggle("hidden", !o.questions_for_customer.length);
+  fill("questions", o.questions_for_customer, (q) => el("li", q));
+  $("reply").value = o.reply;
+  $("meta").textContent = `${d.backend} · ${(d.latency_ms / 1000).toFixed(1)} s · ${d.attempts} attempt(s)` +
+    (d.rule ? ` · rule: ${d.rule.rule}` : "");
+  const sig = Object.entries(d.signals).filter(([, v]) => v !== null && !(Array.isArray(v) && !v.length));
+  if (Object.keys(d.redactions).length) sig.push(["redacted", Object.entries(d.redactions).map(([k, v]) => `${k} ×${v}`).join(", ")]);
+  fill("signals", sig, ([k, v]) => { const tr = document.createElement("tr"); tr.append(el("td", k), el("td", Array.isArray(v) ? v.join(", ") : String(v))); return tr; });
+}
+$("copy").onclick = () => navigator.clipboard.writeText($("reply").value).then(() => { $("meta").textContent = "Copied."; });
+</script>
+</body>
+</html>

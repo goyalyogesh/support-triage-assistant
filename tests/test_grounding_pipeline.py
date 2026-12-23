@@ -1,0 +1,134 @@
+import pytest
+
+from triage.batch import find_incident, triage_batch
+from triage.grounding import check
+from triage.llm.base import LLM
+from triage.llm.fake import FakeBackend
+from triage.models import Category, Escalation, FixStep, TriageOut
+from triage.pipeline import triage
+from triage.runbooks import load
+
+BOOKS = load()
+QUOTA = "openai.RateLimitError: Error code: 429 - {'error': {'message': 'You exceeded your current quota', 'type': 'insufficient_quota'}}"
+
+
+def out(**kw):
+    base = dict(category=Category.quota_insufficient, confidence=0.9, evidence=["You exceeded your current quota"],
+                root_cause="Out of credit.", fix_steps=[FixStep(step_id="quota.insufficient#1", text="Check billing.")],
+                escalation=Escalation.billing, escalation_reason="billing", questions_for_customer=[],
+                reply="Hi, please check https://platform.openai.com/settings/organization/billing/overview. OpenAI Support")
+    return TriageOut(**{**base, **kw})
+
+
+def test_every_category_has_a_runbook_with_steps():
+    assert set(BOOKS) == set(Category)
+    for rb in BOOKS.values():
+        assert len(rb.steps) >= 3 and all(sid.startswith(rb.id.value + "#") for sid in rb.steps)
+        assert rb.links and all(l.startswith("https://") for l in rb.links)
+
+
+def test_good_answer_passes():
+    assert check(out(), BOOKS, QUOTA, None) == []
+
+
+@pytest.mark.parametrize("kw, problem", [
+    ({"fix_steps": [FixStep(step_id="rate_limit.requests_or_tokens#1", text="back off")]}, "is not a step of runbook"),
+    ({"reply": "See https://evil.example/fix. OpenAI Support"}, "link not in runbook"),
+    ({"reply": "We will refund you. OpenAI Support"}, "promise"),
+    ({"reply": "Your key sk-proj-FAKE0example0key0for0tests0only0abc123xyz is wrong"}, "secrets"),
+    ({"evidence": ["a quote that is not there"]}, "quote not found"),
+    ({"escalation": Escalation.none}, "not allowed"),
+])
+def test_bad_answers_are_caught(kw, problem):
+    assert any(problem in p for p in check(out(**kw), BOOKS, QUOTA, None))
+
+
+def test_rule_disagreement_is_a_problem():
+    from triage.extract import extract
+    from triage.rules import apply_rules
+    rule = apply_rules(QUOTA, extract(QUOTA))
+    bad = out(category=Category.rate_limit, escalation=Escalation.none,
+              fix_steps=[FixStep(step_id="rate_limit.requests_or_tokens#1", text="Back off.")], reply="Back off. OpenAI Support")
+    assert any("rule 'quota_code'" in p for p in check(bad, BOOKS, QUOTA, rule))
+
+
+def test_pipeline_end_to_end_with_fake_model_and_no_secret_sent():
+    fake = FakeBackend()
+    r = triage(QUOTA + "\nmy key sk-proj-FAKE0example0key0for0tests0only0abc123xyz, me@example.com", LLM(fake))
+    assert r.out.category == Category.quota_insufficient and r.out.escalation == Escalation.billing
+    assert r.grounding_problems == [] and not r.needs_review and r.attempts == 1
+    assert r.redactions == {"api_key": 1, "email": 1} and any("rotate" in f for f in r.flags)
+    sent = " ".join(sys + user for sys, user in fake.calls)
+    assert "FAKE0example0key" not in sent and "me@example.com" not in sent
+
+
+def test_pipeline_retries_once_with_feedback_then_flags_review():
+    seen = []
+
+    def bad_then_good(system, data):
+        seen.append(data)
+        wrong = {"category": "rate_limit.requests_or_tokens", "escalation": "none",
+                 "fix_steps": [{"step_id": "rate_limit.requests_or_tokens#1", "text": "Back off."}]}
+        good = {"category": "quota.insufficient", "escalation": "billing",
+                "fix_steps": [{"step_id": "quota.insufficient#1", "text": "Check billing."}]}
+        common = {"confidence": 0.8, "evidence": [], "root_cause": "x", "escalation_reason": "x",
+                  "questions_for_customer": [], "reply": "Hi. OpenAI Support"}
+        return {**common, **(wrong if len(seen) == 1 else good)}
+
+    r = triage(QUOTA, LLM(FakeBackend(bad_then_good)))
+    assert r.attempts == 2 and r.grounding_problems == [] and r.out.category == Category.quota_insufficient
+    assert "previous_answer_problems" in seen[1]
+
+    always_wrong = lambda s, d: {**bad_then_good(s, d), "category": "rate_limit.requests_or_tokens", "escalation": "none",
+                                 "fix_steps": [{"step_id": "rate_limit.requests_or_tokens#1", "text": "Back off."}]}
+    r = triage(QUOTA, LLM(FakeBackend(always_wrong)))
+    assert r.needs_review and r.grounding_problems
+
+
+def test_incident_detection_by_time_window():
+    t = ["2026-12-21T09:0{}:00Z Error code: 500 - {{'error': {{'type': 'server_error'}}}}".format(i) for i in (1, 4, 9)]
+    lone = "2026-12-21T15:00:00Z Error code: 500 server_error"
+
+    def server(system, data):  # fake model that calls every 5xx transient
+        return {"category": data.get("forced_category") or "server.transient", "confidence": 0.8, "evidence": [],
+                "root_cause": "x", "fix_steps": [{"step_id": (data.get("forced_category") or "server.transient") + "#1", "text": "x"}],
+                "escalation": "incident" if data.get("forced_category") else "none", "escalation_reason": "x",
+                "questions_for_customer": [], "reply": "Hi. OpenAI Support"}
+
+    results, incident = triage_batch([(str(i), x) for i, x in enumerate(t + [lone])], LLM(FakeBackend(server)), workers=1)
+    assert incident == [0, 1, 2]
+    assert all(results[i].out.category == Category.server_outage and results[i].out.escalation == Escalation.incident for i in incident)
+    assert results[3].out.category == Category.server_transient
+    assert find_incident(results[3:]) == []
+
+
+def test_claude_cli_waits_for_a_missing_binary(monkeypatch):
+    """Claude Code replaces its binary while updating; a brief absence must not fail the ticket."""
+    import json as _json
+    import subprocess
+    from triage.llm import claude_cli
+    seen = iter([None, None, "/bin/claude"])
+    monkeypatch.setattr(claude_cli.shutil, "which", lambda _n: next(seen))
+    monkeypatch.setattr(claude_cli.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(claude_cli.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(
+        cmd, 0, _json.dumps({"structured_output": {"ok": True}}), ""))
+    out, _ = claude_cli.ClaudeCLI().raw("sys", "{}", {}, "haiku")
+    assert out == {"ok": True}
+
+
+def test_claude_cli_never_passes_tools_or_api_key(monkeypatch):
+    import json as _json
+    import subprocess
+    from triage.llm import claude_cli
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "should-not-be-used")
+    got = {}
+
+    def fake_run(cmd, **kw):
+        got.update(cmd=cmd, env=kw["env"], input=kw["input"])
+        return subprocess.CompletedProcess(cmd, 0, _json.dumps({"structured_output": {}}), "")
+    monkeypatch.setattr(claude_cli.subprocess, "run", fake_run)
+    claude_cli.ClaudeCLI(binary="/bin/claude").raw("sys", '{"ticket": "x"}', {}, "sonnet")
+    cmd = got["cmd"]
+    assert cmd[cmd.index("--tools") + 1] == "" and cmd[cmd.index("--setting-sources") + 1] == ""
+    assert "--strict-mcp-config" in cmd and "--disable-slash-commands" in cmd and cmd[cmd.index("--system-prompt") + 1].startswith("sys")
+    assert "ANTHROPIC_API_KEY" not in got["env"] and got["input"] == '{"ticket": "x"}'
