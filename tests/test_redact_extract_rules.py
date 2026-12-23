@@ -96,3 +96,31 @@ def test_safe_ids_are_not_redacted():
 def test_secret_values_in_odd_formats_are_removed(text, leaked):
     out, _ = redact(text)
     assert leaked not in out and find_secrets(out) == [], out
+
+
+from triage.redact import RedactionError  # noqa: E402
+
+
+@pytest.mark.parametrize("text, body", [
+    ("github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz"),   # whole token, not just prefix
+    ("token is xoxp-1234-5678-abcdefSECRETtail", "SECRETtail"),
+    ("MIIEowIBAAKCAQEAsecretbase64line0000\nMIIEowIBAAKCAQEAsecretbase64line1111\n-----END RSA PRIVATE KEY-----",
+     "secretbase64line"),                                                                         # END-only fragment
+    ('DB_TOKEN="abcd1234efgh', "abcd1234efgh"),                                                  # unterminated quote
+    ("password='hunter2hunter2\" trailing", "hunter2hunter2"),                                   # mismatched quotes
+    ("https:/\\admin:pw123456@gw.example.com", "pw123456"),                                      # odd scheme slashes
+])
+def test_whole_secret_is_removed_not_just_a_prefix(text, body):
+    out, _ = redact(text)
+    assert body not in out, out
+
+
+def test_unremovable_fragment_fails_closed():
+    """A mangled key header can't be safely bounded: refuse instead of sending part of a key."""
+    with pytest.raises(RedactionError):
+        redact("----BEGIN PRIVATE KEY----- (dashes damaged)\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC")
+
+
+def test_max_tokens_and_token_counts_are_not_secrets():
+    text = "max_tokens=4096, max_completion_tokens: 2000, tokens per min (TPM): Limit 30000"
+    assert redact(text) == (text, {})

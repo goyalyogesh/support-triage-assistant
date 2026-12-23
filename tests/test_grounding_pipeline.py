@@ -173,8 +173,8 @@ def test_result_shows_original_runbook_text_for_each_step():
     ("https://platform.openai.com@evil.example/x", "userinfo"),
     ("https://evil.example\\@platform.openai.com/docs", "backslashes"),
     ("https://platform.openai.com:8443/docs/guides/error-codes", "non-default port"),
-    ("http://status.openai.com", "not https"),
-    ("//evil.example/fix", "not https"),
+    ("http://status.openai.com", "plain https"),
+    ("//evil.example/fix", "plain https"),
     ("https://api.openai.com.evil.example/v1/models", "not in runbook"),
     ("https://platform.openai.com/docs/guides/error-codes?next=https%3A%2F%2Fevil.example", "not in runbook"),
     ("https://[::1/docs", "malformed"),
@@ -203,3 +203,23 @@ def test_one_failing_ticket_does_not_sink_the_batch():
     results, _ = triage_batch([("1", QUOTA), ("2", "boom")], LLM(FakeBackend(flaky)), workers=1)
     assert results[0].out.category == Category.quota_insufficient and not results[0].needs_review
     assert results[1].needs_review and "triage failed" in results[1].grounding_problems[0]
+
+
+@pytest.mark.parametrize("link", ["https:/evil.com/x", "https:\\\\evil.blog", "https:/\\evil.blog", "\\\\evil.blog\\x",
+                                  "HTTPS:///evil.blog", "javascript://%0aalert(1)"])
+def test_browser_style_link_variants_are_rejected(link):
+    probs = check(out(reply=f"Go to {link} now. OpenAI Support"), BOOKS, QUOTA, None)
+    assert any("link" in p for p in probs), probs
+
+
+def test_api_rejects_unredactable_ticket_without_calling_model():
+    from fastapi.testclient import TestClient
+    from triage.api import app
+    r = TestClient(app, base_url="http://127.0.0.1:8770").post(
+        "/api/triage", json={"text": "----BEGIN PRIVATE KEY----- broken\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC"})
+    assert r.status_code == 422
+
+
+def test_batch_withholds_unredactable_ticket():
+    results, _ = triage_batch([("1", QUOTA), ("2", "----BEGIN PRIVATE KEY----- broken\nabc")], LLM(FakeBackend()), workers=1)
+    assert results[1].needs_review and "withheld" in results[1].redacted_text

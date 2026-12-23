@@ -81,7 +81,10 @@ def triage(text: str, llm: LLM, ticket_id: str | None = None, forced: Category |
 
 def error_result(text: str, err: Exception, ticket_id: str | None = None) -> TriageResult:
     """A fail-closed result for a ticket that couldn't be triaged: a person must handle it."""
-    clean, redactions = redact(text)
+    try:
+        clean, redactions = redact(text)
+    except RedactionError:
+        clean, redactions = "[ticket withheld: it could not be redacted safely]", {}
     out = TriageOut(category=Category.needs_info, confidence=0.0, evidence=[], root_cause="Not triaged (error).",
                     fix_steps=[], escalation="needs_info", escalation_reason="automatic triage failed",
                     questions_for_customer=[], reply="")

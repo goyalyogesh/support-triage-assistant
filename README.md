@@ -106,7 +106,7 @@ Full report, with per-category numbers and every mistake: [evals/REPORT.md](eval
 git clone <this repo> && cd support-triage-assistant
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
-.venv/bin/pytest            # 69 tests, offline, about 1 s
+.venv/bin/pytest            # 85 tests, offline, about 1 s
 ```
 
 **2. Use the web UI**
@@ -202,7 +202,7 @@ runbooks/        12 Markdown runbooks, one per category
 web/index.html   single page, no build step; ticket-derived text is rendered with textContent only (no XSS)
 data/            build_dataset.py → tickets.jsonl (61 labeled synthetic tickets) and samples.json (UI)
 evals/run.py     ablation (rules vs. LLM vs. hybrid) + optional LLM judge → evals/REPORT.md
-tests/           69 offline tests: redaction, extraction, rule precision on the whole set, grounding, retry, incidents, API security
+tests/           85 offline tests: redaction, extraction, rule precision on the whole set, grounding, retry, incidents, API security
 ```
 
 **Tech stack:** Python 3.12+, Pydantic v2, FastAPI + Uvicorn, PyYAML, pytest, the Claude Code CLI (`claude -p`), and plain HTML/JS.
@@ -304,7 +304,7 @@ Short answers to practise. In an interview, expand each with a concrete example 
 **Safety and security**
 
 12. **How do you handle secrets customers paste in tickets?**
-    Regex redaction runs first, before any model call or log. The payload is asserted to be secret-free, the reply is checked for secrets, and the engineer is reminded to tell the customer to rotate the key.
+    Three layers, all failing closed. (1) Precise redaction patterns. (2) A looser second pass, where every pattern consumes the *whole* secret, never just a prefix. (3) A detection-only gate: if any fragment is still recognisable, for example a damaged private-key header, the ticket is withheld and nothing reaches the model. Every model-written field is then checked for secrets, and the engineer is reminded to have the customer rotate the key. A lesson from review: a pattern that *detects* a secret by its prefix must never be used to *redact* it, because that leaves the body behind.
 13. **What about prompt injection in tickets?**
     The ticket is sent as data on stdin, the model has no tools, and the instructions say to ignore embedded commands. Code checks block the effects that matter, such as promises or a wrong category. Injection tickets are part of the eval set.
 14. **How is the local web UI protected?**

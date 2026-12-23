@@ -1,46 +1,62 @@
 """Remove secrets and personal data BEFORE anything is sent to an LLM or stored.
 
-Order matters: specific patterns run before generic ones. Over-redaction is acceptable; leaks are not.
-`find_secrets` is a separate, looser backstop used to check LLM payloads and outputs, so a gap in one
-regex doesn't silently become a gap in the check.
+Three layers, all fail closed:
+1. PATTERNS: precise redaction, specific before generic. Over-redaction is acceptable; leaks are not.
+2. SECOND_PASS: looser patterns that still consume the WHOLE secret (never just a prefix or marker).
+3. find_secrets(): detection only (markers and prefixes included). If it still finds anything after
+   1 and 2, redact() raises RedactionError and the ticket is not sent to the model at all.
 """
 from __future__ import annotations
 
 import re
 
-# (kind, pattern, group to keep in front of the placeholder: 0 = none)
+# One shared list of secret-looking field names, so the redactor and the backstop can't drift apart.
+# "token" matches DB_TOKEN= / token: but not max_tokens= (plural) or "tokens per min".
+SECRET_NAMES = r"api[-_]?key|secret|access[-_]?token|token|password|passwd|pwd"
+_ASSIGN = rf"(?:{SECRET_NAMES})\\*[\"']?\s*[:=]\s*"
+
 PATTERNS: list[tuple[str, re.Pattern, int]] = [
-    ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"), 0),
+    ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"), 0),
+    # END-only fragment: consume the base64 lines before it too
+    ("private_key", re.compile(r"(?:^[A-Za-z0-9+/=]{16,}[ \t]*\r?\n)*-----END [A-Z ]*PRIVATE KEY-----", re.M), 0),
     # OpenAI keys anywhere (no \b: keys often follow a literal "\n", "%3D" or "_"). Masked forms (sk-proj-****abcd) don't match.
     ("api_key", re.compile(r"sk-(?:proj-|svcacct-|admin-)?(?=[A-Za-z0-9_-]*[A-Za-z0-9]{8})[A-Za-z0-9_-]{20,}"), 0),
-    ("github_token", re.compile(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{22,}"), 0),
-    ("slack_token", re.compile(r"xox[abprs]-[A-Za-z0-9-]{10,}"), 0),
-    ("jwt", re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), 0),
-    ("aws_key", re.compile(r"AKIA[0-9A-Z]{16}"), 0),
-    ("url_userinfo", re.compile(r"(?i)(https?://)[^/\s:@]+:[^/\s@]+(?=@)"), 1),
-    ("bearer", re.compile(r"(?i)(bearer\s+)(?!\[REDACTED)[A-Za-z0-9._~+/=-]{16,}"), 1),
+    ("github_token", re.compile(r"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{10,}"), 0),
+    ("slack_token", re.compile(r"xox[abprs]-[A-Za-z0-9-]+"), 0),
+    ("jwt", re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"), 0),
+    ("aws_key", re.compile(r"AKIA[0-9A-Z]{12,}"), 0),
+    ("url_userinfo", re.compile(r"(?i)([a-z][a-z0-9+.-]*:[\\/]+)[^/\\\s:@]+:[^/\\\s@]+(?=@)"), 1),
+    ("bearer", re.compile(r"(?i)(bearer\s+)(?!\[REDACTED)[A-Za-z0-9._~+/=-]{12,}"), 1),
     ("basic_auth", re.compile(r"(?i)(basic\s+)(?!\[REDACTED)[A-Za-z0-9+/]{12,}={0,2}"), 1),
-    # key=value / key: value for secret-looking names (OPENAI_API_KEY=..., "password": "...", token: ...)
-    # key=value / key: value for secret-looking names. Handles JSON, escaped quotes (\\") and quoted values with spaces.
-    ("secret_value", re.compile(r"""(?i)((?:api[-_]?key|secret|access[-_]?token|token|password|passwd)\\*["']?\s*[:=]\s*)"""
-                                r"""(?:(\\*["'])(?!\[REDACTED)(.{4,}?)\2|(?!\\*["'])(?!\[REDACTED)([^\s,;}{]{6,}))"""), 1),
+    # name=value: matching quotes | unterminated quote (to end of line) | unquoted value
+    ("secret_value", re.compile(rf"(?i)({_ASSIGN})"
+                                r"""(?:(\\*["'])(?!\[REDACTED).{4,}?\2|\\*["'](?!\[REDACTED)[^\r\n]{4,}|(?!\\*["'])(?!\[REDACTED)[^\s,;}{]{6,})"""), 1),
     ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), 0),
     ("phone", re.compile(r"(?<![\w-])(?:\+?1[ .-]?)?\(?\d{3}\)?[ .-]\d{3}[ .-]\d{4}(?![\w-])"), 0),
 ]
 
-# Looser detectors for the backstop check. Safe ids (req_..., org-..., proj_..., file-...) never match these.
+# Second pass: looser, but every pattern consumes the whole secret it matches.
+SECOND_PASS: list[tuple[str, re.Pattern]] = [
+    ("api_key", re.compile(r"sk-[A-Za-z0-9_-]{16,}")),
+    ("github_token", re.compile(r"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]*")),
+    ("slack_token", re.compile(r"xox[abprs]-[A-Za-z0-9-]*")),
+    ("jwt", re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*")),
+    ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+")),
+]
+
+# Detection only (may match just a prefix or a marker). Safe ids (req_, org-, proj_, file-) never match.
 BACKSTOP: list[tuple[str, re.Pattern]] = [
     ("api_key", re.compile(r"sk-[A-Za-z0-9_-]{16,}")),
-    ("github_token", re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_")),
+    ("github_token", re.compile(r"gh[pousr]_[A-Za-z0-9]{8,}|github_pat_")),
     ("slack_token", re.compile(r"xox[abprs]-")),
     ("jwt", re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.")),
     ("aws_key", re.compile(r"AKIA[0-9A-Z]{12,}")),
-    ("private_key", re.compile(r"PRIVATE KEY-----")),
+    ("private_key", re.compile(r"PRIVATE KEY")),
     ("bearer", re.compile(r"(?i)bearer\s+(?!\[REDACTED)[A-Za-z0-9._~+/=-]{12,}")),
-    ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+")),
-    ("secret_value", re.compile(r"(?i)(?:api[-_]?key|secret|access[-_]?token|password|passwd)\\*[\"']?\s*[:=]\s*\\*[\"']?(?!\[REDACTED)[^\s\"',;}{\\]{6,}")),
     ("basic_auth", re.compile(r"(?i)\bbasic\s+(?!\[REDACTED)[A-Za-z0-9+/]{12,}")),
-    ("url_userinfo", re.compile(r"(?i)https?://(?!\[REDACTED)[^/\s@]+:[^/\s@]+@")),
+    ("url_userinfo", re.compile(r"(?i)[a-z][a-z0-9+.-]*:[\\/]+(?!\[REDACTED)[^/\\\s@]+:[^/\\\s@]+@")),
+    ("secret_value", re.compile(rf"(?i){_ASSIGN}\\*[\"']?(?!\[REDACTED)[^\s\"',;}}{{\\]{{6,}}")),
+    ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+")),
 ]
 
 
@@ -48,22 +64,24 @@ class RedactionError(RuntimeError):
     """A secret survived redaction. Fail closed: nothing is sent to the model."""
 
 
+def _apply(text: str, counts: dict[str, int], kind: str, pat: re.Pattern, keep: int = 0) -> str:
+    def sub(m: re.Match) -> str:
+        counts[kind] = counts.get(kind, 0) + 1
+        return (m.group(keep) if keep else "") + f"[REDACTED_{kind.upper()}]"
+    return pat.sub(sub, text)
+
+
 def redact(text: str) -> tuple[str, dict[str, int]]:
     counts: dict[str, int] = {}
     for kind, pat, keep in PATTERNS:
-        def sub(m: re.Match, kind=kind, keep=keep) -> str:
-            counts[kind] = counts.get(kind, 0) + 1
-            return (m.group(keep) if keep else "") + f"[REDACTED_{kind.upper()}]"
-        text = pat.sub(sub, text)
-    # Second pass: anything the looser backstop still sees is removed too, so "detected" always implies "redacted".
-    for kind, pat in BACKSTOP:
-        def sub2(m: re.Match, kind=kind) -> str:
-            counts[kind] = counts.get(kind, 0) + 1
-            return f"[REDACTED_{kind.upper()}]"
-        text = pat.sub(sub2, text)
+        text = _apply(text, counts, kind, pat, keep)
+    for kind, pat in SECOND_PASS:
+        text = _apply(text, counts, kind, pat)
+    if left := find_secrets(text):
+        raise RedactionError(f"could not fully redact: {left}")
     return text, counts
 
 
 def find_secrets(text: str) -> list[str]:
-    """Kinds of secrets still present (independent backstop for prompts and outputs)."""
+    """Kinds of secrets (or secret fragments) still present. Detection only; used as the final gate."""
     return sorted({kind for kind, pat in BACKSTOP if pat.search(text)})
