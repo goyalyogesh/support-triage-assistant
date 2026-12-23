@@ -37,14 +37,26 @@ TLD_SET = set(TLDS.split("|"))
 DOTTED = re.compile(r"(?<![A-Za-z0-9@.-])[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 
 
+MAX_HOSTS_PER_RUN = 3
+MAX_PROBLEMS = 20
+
+
 def bare_hosts(text: str) -> list[str]:
     out = []
     for m in DOTTED.finditer(text):
         labels = m.group(0).lower().split(".")
         if labels[0] == "www":
             out.append(".".join(labels))
-        # Every prefix ending in a listed TLD is a host: "evil.com.Then" or "evil.com.x" still yields evil.com.
-        out += [".".join(labels[:i + 1]) for i in range(1, len(labels)) if labels[i] in TLD_SET]
+        # Prefixes ending in a listed TLD are hosts: "evil.com.Then" or "evil.com.x" still yields evil.com.
+        # At most MAX_HOSTS_PER_RUN per run keeps the output linear; any of them that is unexpected is
+        # already a problem, so the cap fails closed (a long run of hosts can't hide one past the cap).
+        found = 0
+        for i in range(1, len(labels)):
+            if labels[i] in TLD_SET:
+                out.append(".".join(labels[:i + 1])[:253])
+                found += 1
+                if found == MAX_HOSTS_PER_RUN:
+                    break
     return out
 ALWAYS_OK_HOSTS = {"status.openai.com", "api.openai.com", "platform.openai.com", "help.openai.com", "openai.com"}
 
@@ -117,7 +129,7 @@ def check(out: TriageOut, books: dict[Category, Runbook], ticket: str, rule: Rul
         for host in bare_hosts(URL.sub(" ", text)):
             h = host.lower().removeprefix("www.")
             if h not in allowed_hosts:
-                problems.append(f"{name}: unexpected domain '{host}'")
+                problems.append(f"{name}: unexpected domain '{host[:80]}'")
         if m := PROMISES.search(text):
             problems.append(f"{name}: makes a promise only billing can make ('{m.group(0)}')")
         if leaked := find_secrets(text):
@@ -129,4 +141,5 @@ def check(out: TriageOut, books: dict[Category, Runbook], ticket: str, rule: Rul
             problems.append(f"evidence: quote not found in ticket: '{q[:60]}'")
         if leaked := find_secrets(q):
             problems.append(f"evidence: contains secrets {leaked}")
-    return problems
+    # Deduplicated and capped: the list goes back to the model in the retry payload.
+    return list(dict.fromkeys(problems))[:MAX_PROBLEMS]

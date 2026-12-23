@@ -253,3 +253,9 @@ def test_glued_scheme_is_still_a_link(text):
 def test_domain_hidden_mid_run_is_found(text):
     from triage.grounding import bare_hosts
     assert "evil.com" in [h.removeprefix("www.") for h in bare_hosts(text)]
+
+
+def test_bare_hosts_output_is_bounded_on_long_runs():
+    from triage.grounding import MAX_HOSTS_PER_RUN, bare_hosts
+    hosts = bare_hosts("a" + ".com" * 5000)
+    assert len(hosts) == MAX_HOSTS_PER_RUN and all(len(h) <= 253 for h in hosts)

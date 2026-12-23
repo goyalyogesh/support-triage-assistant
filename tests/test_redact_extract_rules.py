@@ -270,3 +270,14 @@ def test_url_userinfo_without_colon_or_with_backslash_or_at(text):
     assert "[REDACTED_URL_USERINFO]@" in out
     for frag in ("ghtoken123abc", "pw\\x", "u:p", "b:c"):
         assert frag not in out
+
+
+@pytest.mark.parametrize("text", ["proxy:\\nhttp://admin:s3cret@db:5432", "https://https://user:s3cret@host"])
+def test_separator_starting_inside_previous_authority_is_scanned(text):
+    out, _ = redact(text)
+    assert "s3cret" not in out
+
+
+def test_backstop_detects_userinfo_independently():
+    assert "url_userinfo" in find_secrets("x ftp://user:pw@host")
+    assert "url_userinfo" not in find_secrets("x ftp://[REDACTED_URL_USERINFO]@host")

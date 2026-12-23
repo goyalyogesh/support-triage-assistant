@@ -58,6 +58,8 @@ BACKSTOP: list[tuple[str, re.Pattern]] = [
     ("bearer", re.compile(r"(?i)bearer\s+(?!\[REDACTED)[A-Za-z0-9._~+/=-]{12,}")),
     ("basic_auth", re.compile(r"(?i)\bbasic\s+(?!\[REDACTED)[A-Za-z0-9+/]{12,}")),
     # On a secret assignment line, anything but one lone placeholder counts as a leak.
+    # Independent of the redactor's parser: slashes, then a bounded run with no '/', whitespace or '@', then '@'.
+    ("url_userinfo", re.compile(r":[\\/]+(?![\\/]*\[REDACTED_URL_USERINFO\]@)[^/\s@]{1,512}@")),
     ("secret_value", re.compile(rf"(?im){_ASSIGN}(?!\s{{0,200}}\[REDACTED_[A-Z_]{{1,30}}\][ \t]*$)[^\s]")),
     ("email", re.compile(r"[A-Za-z0-9._%+-]@[A-Za-z0-9-]{1,63}\.")),
 ]
@@ -106,10 +108,12 @@ USERINFO_DONE = "[REDACTED_URL_USERINFO]"
 def _userinfo_spans(text: str) -> list[tuple[int, int]]:
     """Userinfo of every "scheme://userinfo@host" (colon or not, any scheme, glued to anything).
     Like a browser: the authority runs to the next '/' or whitespace and userinfo ends at its LAST '@'.
-    Linear: a separator inside an authority already scanned is skipped, so no character is scanned twice."""
+    Linear: each authority starts after the previous one ended. A separator is skipped only when it lies
+    WHOLLY inside the scanned region; one whose ':' ends the previous authority ("proxy:\\nhttp://u:p@h",
+    "https://https://u:p@h") is still scanned."""
     spans, done = [], 0
     for m in URL_SEP.finditer(text):
-        if m.start() < done:
+        if m.end() <= done:
             continue
         end = AUTHORITY.match(text, m.end()).end()
         done = end
