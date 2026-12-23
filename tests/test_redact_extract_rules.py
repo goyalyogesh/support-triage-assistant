@@ -347,3 +347,10 @@ def test_scheme_relative_scans_stay_fast(unit):
     except RedactionError:
         pass
     assert time.perf_counter() - start < 0.2
+
+
+def test_secret_assignment_with_at_inside_a_url_like_run():
+    out, _ = redact("//password=P@ssw0rd123")
+    assert "ssw0rd123" not in out
+    out, _ = redact("//DB_TOKEN=ab@cdef tail")
+    assert "cdef" not in out and "tail" not in out

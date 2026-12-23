@@ -20,6 +20,8 @@ SECRET_NAMES = (r"api[-_]?key|access[-_]?key|secret[a-z0-9_-]{0,40}|private[-_]?
 # Whitespace (newlines included) is bounded, so "password:\n  value" and wide alignment are covered.
 _ASSIGN = rf"(?:{SECRET_NAMES})\\*[\"']?\s{{0,200}}[:=]\s{{0,200}}"
 
+SECRET_VALUE = re.compile(rf"(?im)({_ASSIGN})(?!\s{{0,200}}\[REDACTED_[A-Z_]{{1,30}}\][ \t]*$)[^\r\n]+")
+
 PATTERNS: list[tuple[str, re.Pattern, int]] = [
     ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"), 0),
     # OpenAI keys anywhere (no \b: keys often follow a literal "\n", "%3D" or "_"). Masked forms (sk-proj-****abcd) don't match.
@@ -32,7 +34,7 @@ PATTERNS: list[tuple[str, re.Pattern, int]] = [
     ("basic_auth", re.compile(r"(?i)(basic\s+)(?!\[REDACTED)[A-Za-z0-9+/]{12,}={0,2}"), 1),
     # name=value / name: value -> redact to the END OF THE LINE. Over-redaction is fine; parsing quotes isn't worth the risk.
     # Skipped only when the whole rest of the line is already a single placeholder.
-    ("secret_value", re.compile(rf"(?im)({_ASSIGN})(?!\s{{0,200}}\[REDACTED_[A-Z_]{{1,30}}\][ \t]*$)[^\r\n]+"), 1),
+    ("secret_value", SECRET_VALUE, 1),
     # The lookbehind allows one start per run, so the unbounded local part stays linear and is consumed whole.
     ("email", re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}\b"), 0),
     ("phone", re.compile(r"(?<![\w-])(?:\+?1[ .-]?)?\(?\d{3}\)?[ .-]\d{3}[ .-]\d{4}(?![\w-])"), 0),
@@ -142,6 +144,9 @@ def _redact_userinfo(text: str, counts: dict[str, int]) -> str:
 
 def redact(text: str) -> tuple[str, dict[str, int]]:
     counts: dict[str, int] = {}
+    # Secret assignments first: the userinfo scan stops at an '@', which could split "password=P@ss..."
+    # and hide the name from the end-of-line rule.
+    text = _apply(text, counts, "secret_value", SECRET_VALUE, 1)
     text = _redact_userinfo(text, counts)
     for kind, pat, keep in PATTERNS:
         text = _apply(text, counts, kind, pat, keep)
