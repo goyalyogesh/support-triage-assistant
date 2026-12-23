@@ -229,3 +229,9 @@ def test_batch_withholds_unredactable_ticket():
                                    "See x//evil.blog/a", "Visit 访问evil.com now", "Visit _evil.com now"])
 def test_links_and_hosts_without_word_boundaries_are_caught(reply):
     assert check(out(reply=reply + ". OpenAI Support"), BOOKS, QUOTA, None), reply
+
+
+@pytest.mark.parametrize("text", ["访问evil.com获取", "see _evil.com_ now", "→evil.com←", "go to evil.com."])
+def test_bare_domain_found_next_to_non_ascii_or_underscore(text):
+    from triage.grounding import BARE_HOST
+    assert "evil.com" in BARE_HOST.findall(text)

@@ -153,3 +153,58 @@ def test_entropy_layer_keeps_openai_ids_and_plain_text():
     text = ("req_7f3a9c21b8e44d10aa11bb22cc33dd44ee55 chatcmpl-AbC123dEf456GhI789jKl012MnO345 "
             "https://platform.openai.com/docs/guides/error-codes/api-errors")
     assert redact(text) == (text, {})
+
+
+# --- Round 5: regex denial of service and exemption bypasses ---
+
+import time
+
+import pytest
+
+from triage import grounding
+from triage.extract import extract as _extract
+from triage.redact import RedactionError
+
+
+ADVERSARIAL = ["secret", "secret_", "secret-a", "a", "a.", "sk-", "sk-proj-", "a@", "http://a:", "token:",
+               "password= ", "-----BEGIN ", "Bearer ", "eyJaaaaaaaaa.", "aA1_", "www.", "a.com.", "gpt-."]
+
+
+@pytest.mark.parametrize("unit", ADVERSARIAL)
+def test_regexes_stay_fast_on_max_size_adversarial_input(unit):
+    # The API accepts 20,000 characters. "secret" * 3333 used to hang redact() for minutes.
+    text = (unit * (20_000 // len(unit) + 1))[:20_000]
+    start = time.perf_counter()
+    try:
+        redact(text)
+    except RedactionError:
+        pass
+    _extract(text)
+    grounding.URL.findall(text)
+    grounding.BARE_HOST.findall(text)
+    assert time.perf_counter() - start < 2.0
+
+
+def test_safe_id_prefix_does_not_exempt_an_appended_secret():
+    full_id = "req_AbC123xyZ9876543210QwErTy0987654321zz"
+    assert redact(f"id {full_id} ok")[0] == f"id {full_id} ok"
+    out, _ = redact("key req_x9Kq2LmN8pR4tV6wY1zA3bC5dE7fG0hJ-SECRETBODY end")
+    assert "SECRETBODY" not in out
+
+
+def test_value_after_name_or_slash_is_judged_on_its_own():
+    out, _ = redact("cfg/aB3dE5gH7jK9mN1pQ3sT5vX7zA9cE1gI3kM5 x")
+    assert "aB3dE5gH7jK9" not in out
+
+
+def test_text_after_a_placeholder_on_a_secret_line_is_redacted():
+    out, _ = redact("token=[REDACTED_API_KEY] realSecretValue123")
+    assert "realSecretValue123" not in out
+    assert redact("password: [REDACTED_SECRET_VALUE]") == ("password: [REDACTED_SECRET_VALUE]", {})
+
+
+@pytest.mark.parametrize("line", ["secretkey=abc", "SECRET_ACCESS_KEY=abcd", "client_secret: zz", "secret_token: q1"])
+def test_secret_name_variants_still_redacted(line):
+    out, _ = redact(line)
+    assert out.endswith("[REDACTED_SECRET_VALUE]")
+    assert not find_secrets(out)
