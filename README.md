@@ -106,7 +106,7 @@ Full report, with per-category numbers and every mistake: [evals/REPORT.md](eval
 git clone <this repo> && cd support-triage-assistant
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
-.venv/bin/pytest            # 190 tests, offline, about 1 s
+.venv/bin/pytest            # 195 tests, offline, about 1 s
 ```
 
 **2. Use the web UI**
@@ -202,7 +202,7 @@ runbooks/        12 Markdown runbooks, one per category
 web/index.html   single page, no build step; ticket-derived text is rendered with textContent only (no XSS)
 data/            build_dataset.py → tickets.jsonl (61 labeled synthetic tickets) and samples.json (UI)
 evals/run.py     ablation (rules vs. LLM vs. hybrid) + optional LLM judge → evals/REPORT.md
-tests/           190 offline tests: redaction (incl. regex timing), extraction, rule precision on the whole set, grounding, retry, incidents, API security
+tests/           195 offline tests: redaction (incl. regex timing), extraction, rule precision on the whole set, grounding, retry, incidents, API security
 ```
 
 **Tech stack:** Python 3.12+, Pydantic v2, FastAPI + Uvicorn, PyYAML, pytest, the Claude Code CLI (`claude -p`), and plain HTML/JS.

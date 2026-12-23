@@ -354,3 +354,26 @@ def test_secret_assignment_with_at_inside_a_url_like_run():
     assert "ssw0rd123" not in out
     out, _ = redact("//DB_TOKEN=ab@cdef tail")
     assert "cdef" not in out and "tail" not in out
+
+
+PEM_BODY = "MIIBshort\nabc\nQ1w2E3r4\n"
+
+
+@pytest.mark.parametrize("text", [f"private_key: -----BEGIN RSA PRIVATE KEY-----\n{PEM_BODY}-----END RSA PRIVATE KEY-----\nok",
+                                  f"private_key: -----BEGIN PRIVATE KEY-----\n{PEM_BODY}"])
+def test_pem_after_secret_name_is_removed_whole(text):
+    out, _ = redact(text)
+    for frag in ("MIIBshort", "abc", "Q1w2E3r4"):
+        assert frag not in out
+
+
+def test_url_credentials_and_secret_name_in_one_run():
+    out, _ = redact("postgres://admin:hunter2/token=x@db")
+    assert "hunter2" not in out and "admin" not in out
+
+
+@pytest.mark.parametrize("text,secret", [("access_token: Bearer\nabcdefABCDEF123456", "abcdefABCDEF123456"),
+                                         ("token: Basic\ndXNlcjpwYXNzd29yZA==", "dXNlcjpwYXNzd29yZA")])
+def test_line_wrapped_bearer_and_basic_after_secret_name(text, secret):
+    out, _ = redact(text)
+    assert secret not in out

@@ -132,24 +132,39 @@ def _userinfo_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _redact_userinfo(text: str, counts: dict[str, int]) -> str:
+# Marker-based rules: each needs a marker (a name, "BEGIN", "Bearer", "://") that another rule could
+# destroy. So all of them find spans on the ORIGINAL text and the union is redacted in one go.
+MARKER_KINDS = ("private_key", "bearer", "basic_auth", "secret_value")
+
+
+def _marker_pass(text: str, counts: dict[str, int]) -> str:
+    spans: list[tuple[int, int, str]] = []
+    for kind, pat, keep in PATTERNS:
+        if kind in MARKER_KINDS:
+            spans += [(m.end(keep) if keep else m.start(), m.end(), kind) for m in pat.finditer(text)]
+    spans += [(a, b, "url_userinfo") for a, b in _userinfo_spans(text) if text[a:b] != USERINFO_DONE]
+    merged: list[list] = []
+    for a, b, kind in sorted(spans):
+        if a >= b:
+            continue
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b, kind])
     parts, last = [], 0
-    for a, b in _userinfo_spans(text):
-        if text[a:b] != USERINFO_DONE:
-            counts["url_userinfo"] = counts.get("url_userinfo", 0) + 1
-        parts += [text[last:a], USERINFO_DONE]
+    for a, b, kind in merged:
+        counts[kind] = counts.get(kind, 0) + 1
+        parts += [text[last:a], f"[REDACTED_{kind.upper()}]"]
         last = b
     return "".join(parts) + text[last:]
 
 
 def redact(text: str) -> tuple[str, dict[str, int]]:
     counts: dict[str, int] = {}
-    # Secret assignments first: the userinfo scan stops at an '@', which could split "password=P@ss..."
-    # and hide the name from the end-of-line rule.
-    text = _apply(text, counts, "secret_value", SECRET_VALUE, 1)
-    text = _redact_userinfo(text, counts)
+    text = _marker_pass(text, counts)
     for kind, pat, keep in PATTERNS:
-        text = _apply(text, counts, kind, pat, keep)
+        if kind not in MARKER_KINDS:
+            text = _apply(text, counts, kind, pat, keep)
     for kind, pat in SECOND_PASS:
         text = _apply(text, counts, kind, pat)
     text = _high_entropy(text, counts)
