@@ -1,3 +1,4 @@
+import json
 from conftest import tickets
 from triage.extract import extract
 from triage.models import Category
@@ -281,3 +282,33 @@ def test_separator_starting_inside_previous_authority_is_scanned(text):
 def test_backstop_detects_userinfo_independently():
     assert "url_userinfo" in find_secrets("x ftp://user:pw@host")
     assert "url_userinfo" not in find_secrets("x ftp://[REDACTED_URL_USERINFO]@host")
+
+
+@pytest.mark.parametrize("text", [":" + "\\" * 19999, ":" + "/" * 19999, json.dumps(":" + "\\" * 19999)[:20000],
+                                  "//a:" * 5000, "//a:/" * 4000])
+def test_backstop_is_fast_on_slash_runs(text):
+    start = time.perf_counter()
+    find_secrets(text)
+    try:
+        redact(text)
+    except RedactionError:
+        pass
+    assert time.perf_counter() - start < 0.2
+
+
+@pytest.mark.parametrize("text", ["db postgres://admin:pa/ss@db", "redis://u:x/y/z@cache:6379/0"])
+def test_password_with_slash_and_dotless_host_is_redacted(text):
+    out, _ = redact(text)
+    assert "pa/ss" not in out and "x/y/z" not in out
+    assert "[REDACTED_URL_USERINFO]@" in out
+
+
+@pytest.mark.parametrize("text", ["see https://host:8080/users/a@b.example", "http://localhost:8000/v1/x"])
+def test_host_port_paths_are_not_userinfo(text):
+    out, counts = redact(text)
+    assert "url_userinfo" not in counts
+
+
+def test_password_starting_with_slash_is_redacted():
+    out, _ = redact("u https://user:/s3cret@host")
+    assert "s3cret" not in out

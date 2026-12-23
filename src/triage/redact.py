@@ -59,7 +59,10 @@ BACKSTOP: list[tuple[str, re.Pattern]] = [
     ("basic_auth", re.compile(r"(?i)\bbasic\s+(?!\[REDACTED)[A-Za-z0-9+/]{12,}")),
     # On a secret assignment line, anything but one lone placeholder counts as a leak.
     # Independent of the redactor's parser: slashes, then a bounded run with no '/', whitespace or '@', then '@'.
-    ("url_userinfo", re.compile(r":[\\/]+(?![\\/]*\[REDACTED_URL_USERINFO\]@)[^/\s@]{1,512}@")),
+    # (?![\\/]) stops backtracking inside a slash run, so each start costs at most one bounded scan.
+    ("url_userinfo", re.compile(r":[\\/]+(?![\\/])(?!\[REDACTED_URL_USERINFO\]@)[^/\s@]{1,512}@")),
+    # Broader than the redactor: name:password@ where the password contains '/' (not host:port/...).
+    ("url_userinfo", re.compile(r"[\\/]{2}[^/\\\s@:]{0,128}:(?!\d{1,5}(?:[/\s]|$))[^\s@]{1,512}(?<!\[REDACTED_URL_USERINFO\])@")),
     ("secret_value", re.compile(rf"(?im){_ASSIGN}(?!\s{{0,200}}\[REDACTED_[A-Z_]{{1,30}}\][ \t]*$)[^\s]")),
     ("email", re.compile(r"[A-Za-z0-9._%+-]@[A-Za-z0-9-]{1,63}\.")),
 ]
@@ -102,6 +105,9 @@ def _high_entropy(text: str, counts: dict[str, int]) -> str:
 
 URL_SEP = re.compile(r":[\\/]+")
 AUTHORITY = re.compile(r"[^/\s]*")
+PORT = re.compile(r"[^:]*:\d{1,5}")
+# A password containing '/' ("postgres://admin:pa/ss@db"): look a bounded distance past the '/' for the '@'.
+PAST_SLASH_AT = re.compile(r"[^\s@]{0,512}@")
 USERINFO_DONE = "[REDACTED_URL_USERINFO]"
 
 
@@ -118,6 +124,12 @@ def _userinfo_spans(text: str) -> list[tuple[int, int]]:
         end = AUTHORITY.match(text, m.end()).end()
         done = end
         at = text.rfind("@", m.end(), end)
+        auth = text[m.end():end]
+        if at < 0 and ":" in auth and not PORT.fullmatch(auth):
+            # "name:pass" with no '@' yet and not "host:port": the password may go on past a '/'.
+            if far := PAST_SLASH_AT.match(text, end):
+                at = far.end() - 1
+                done = at
         if at > m.end():
             spans.append((m.end(), at))
     return spans
