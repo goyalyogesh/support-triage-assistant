@@ -132,3 +132,38 @@ def test_claude_cli_never_passes_tools_or_api_key(monkeypatch):
     assert cmd[cmd.index("--tools") + 1] == "" and cmd[cmd.index("--setting-sources") + 1] == ""
     assert "--strict-mcp-config" in cmd and "--disable-slash-commands" in cmd and cmd[cmd.index("--system-prompt") + 1].startswith("sys")
     assert "ANTHROPIC_API_KEY" not in got["env"] and got["input"] == '{"ticket": "x"}'
+
+
+@pytest.mark.parametrize("kw, problem", [
+    ({"reply": "See HTTPS://EVIL.example/fix. OpenAI Support"}, "link not in runbook"),
+    ({"reply": "Visit www.evil-support.com for help. OpenAI Support"}, "unexpected domain"),
+    ({"reply": "Go to openai-billing-help.xyz now. OpenAI Support"}, "unexpected domain"),
+    ({"reply": "We confirm you will receive a $500 service credit. OpenAI Support"}, "promise"),
+    ({"reply": "We'll add a courtesy credit to your account. OpenAI Support"}, "promise"),
+    ({"reply": "Your balance will be credited to your account. OpenAI Support"}, "promise"),
+    ({"reply": "We are refunding the charge. OpenAI Support"}, "promise"),
+    ({"root_cause": "Out of credit; we will issue a refund."}, "root_cause: makes a promise"),
+    ({"escalation_reason": "see https://evil.example"}, "escalation_reason: link"),
+    ({"questions_for_customer": ["Email it to support@evil.example"]}, "questions[0]"),
+    ({"fix_steps": [FixStep(step_id="quota.insufficient#1", text="Use key sk-proj-FAKE0example0key0for0tests0only0abc123xyz")]},
+     "fix_steps[0]: contains secrets"),
+])
+def test_checks_cover_bypasses_and_every_text_field(kw, problem):
+    assert any(problem in p for p in check(out(**kw), BOOKS, QUOTA, None)), check(out(**kw), BOOKS, QUOTA, None)
+
+
+@pytest.mark.parametrize("reply", [
+    "Check your credit balance and whether prepaid credits expired. OpenAI Support",
+    "After adding credit or raising a budget, wait a few minutes and retry. OpenAI Support",
+    "We recommend adding credit before retrying. OpenAI Support",
+    "You mentioned you added $5 credit; access to o3 may depend on tier. OpenAI Support",
+    "Run curl https://api.openai.com/v1/models to test, see https://status.openai.com and help.openai.com. OpenAI Support",
+    "Open app/main.py and the .env file; asyncio.gather and client.models.list() help. OpenAI Support",
+])
+def test_normal_replies_are_not_flagged(reply):
+    assert check(out(reply=reply), BOOKS, QUOTA, None) == []
+
+
+def test_result_shows_original_runbook_text_for_each_step():
+    r = triage(QUOTA, LLM(FakeBackend()))
+    assert r.step_sources and all(sid.startswith("quota.insufficient#") for sid in r.step_sources)

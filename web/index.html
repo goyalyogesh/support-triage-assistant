@@ -99,7 +99,12 @@ function show(d) {
   fill("alerts", alerts, ([cls, t]) => { const a = el("div", t); a.className = "alert " + cls; return a; });
   $("cause").textContent = o.root_cause;
   fill("evidence", o.evidence, (q) => el("li", "“" + q + "”"));
-  fill("steps", o.fix_steps, (s) => { const li = el("li", s.text + " "); li.append(el("code", s.step_id)); return li; });
+  fill("steps", o.fix_steps, (s) => {
+    const li = el("li", s.text + " "); li.append(el("code", s.step_id));
+    const src = d.step_sources[s.step_id];
+    if (src) { const r = el("div", "Runbook: " + src); r.className = "muted"; li.append(r); }   // compare tailored vs. original
+    return li;
+  });
   $("qwrap").classList.toggle("hidden", !o.questions_for_customer.length);
   fill("questions", o.questions_for_customer, (q) => el("li", q));
   $("reply").value = o.reply;

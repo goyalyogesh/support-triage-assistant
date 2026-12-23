@@ -72,5 +72,7 @@ def triage(text: str, llm: LLM, ticket_id: str | None = None, forced: Category |
         flags.append("Low confidence.")
     return TriageResult(ticket_id=ticket_id, redacted_text=clean, redactions=redactions, signals=signals, rule=rule,
                         out=out, grounding_problems=problems, attempts=attempts,
+                        step_sources={st.step_id: books[out.category].steps[st.step_id] for st in out.fix_steps
+                                      if st.step_id in books[out.category].steps},
                         needs_review=bool(problems) or out.confidence < 0.6, flags=flags,
                         backend=llm.backend.name, cost_usd=cost, latency_ms=int((time.monotonic() - t0) * 1000))

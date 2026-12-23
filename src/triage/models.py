@@ -77,6 +77,7 @@ class TriageResult(BaseModel):
     rule: RuleHit | None
     out: TriageOut
     grounding_problems: list[str] = []
+    step_sources: dict[str, str] = {}   # runbook step id -> original runbook text, shown next to the tailored step
     attempts: int = 1
     needs_review: bool = False
     flags: list[str] = []

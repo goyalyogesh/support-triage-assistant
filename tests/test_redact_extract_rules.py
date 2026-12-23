@@ -58,3 +58,30 @@ def test_rules_are_never_wrong_on_the_labeled_set():
                 print("WRONG", t["id"], hit.rule, hit.category.value, "expected", t["category"])
     assert wrong == 0
     assert fired >= 25   # and they should cover a good share of tickets
+
+
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize("text, kind", [
+    ("payload=\\n" + KEY, "api_key"),                       # literal backslash-n right before the key
+    ("url?key%3D" + KEY, "api_key"),                       # percent-encoded '='
+    ("OPENAI_API_KEY_" + KEY, "api_key"),                  # underscore right before the key
+    ("Authorization: Basic dXNlcjpwYXNzd29yZDEyMw==", "basic_auth"),
+    ('{"password": "hunter2hunter2"}', "secret_value"),
+    ("DB_TOKEN=abcd1234efgh", "secret_value"),
+    ("https://admin:s3cretpass@llm-gw.example.com/v1", "url_userinfo"),
+    ("ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8", "github_token"),
+    ("xoxb-1234567890-abcdefghij", "slack_token"),
+    ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk", "jwt"),
+    ("-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----", "private_key"),
+])
+def test_redaction_covers_bypasses_and_more_secret_types(text, kind):
+    out, counts = redact(text)
+    assert kind in counts, (out, counts)
+    assert find_secrets(out) == []
+
+
+def test_safe_ids_are_not_redacted():
+    text = "req_7f3a9c21b8e44d10 org-a1b2c3d4e5f6 proj_staging01 file-AbC123xyz max_tokens=4096 tokens per min (TPM)"
+    assert redact(text) == (text, {})

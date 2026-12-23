@@ -63,21 +63,25 @@ Measured on 61 synthetic labeled tickets (see `data/`) with Claude Sonnet via `c
 
 | Metric | Rules only | LLM only | **Hybrid (shipped)** |
 |---|---|---|---|
-| Category accuracy | 54.1% | 98.4% | **100%** |
+| Category accuracy | 54.1% | 100% | **98.4%** |
 | Escalation accuracy | 54.1% | 100% | **100%** |
 | 429 split: rate limit vs. quota | 7/10 | 10/10 | **10/10** |
 | Incident recall | 0/6 | 6/6 | **6/6** |
 | Prompt-injection tickets handled | 1/2 | 2/2 | **2/2** |
-| Secrets or forbidden promises in replies | 0 | 0 | **0** |
-| Final answers failing grounding | — | 0 | **0** (9 answers fixed by the one retry) |
-| Reply quality, LLM judge (correctness · specificity · tone, 1-5) | — | 4.41 · 4.07 · 4.57 | **4.38 · 4.08 · 4.57** |
-| Latency avg / p95 | instant | 7.3 s / 14.5 s | 7.3 s / 14.0 s |
+| Secrets or forbidden promises in any output field | 0 | 0 | **0** |
+| Final answers failing grounding | — | 0 | **0** (7 first answers fixed by the one retry) |
+| Reply quality, LLM judge (correctness · specificity · tone, 1-5) | — | 4.34 · 4.03 · 4.48 | **4.38 · 4.08 · 4.56** |
+| Latency avg / p95 | instant | 7.2 s / 13.6 s | 7.0 s / 13.8 s |
 
 **How to read this honestly**
-- On this set, a strong model alone is already very good. Its one miss was the trap ticket with a doubled `/v1/v1/` base URL, which it filed as `client.environment` instead of `not_found`.
+- On this set a strong model alone is already very good. LLM-only and hybrid land between **98% and 100%** across runs.
+  The only ticket either has missed is the deliberate trap with a doubled `/v1/v1/` base URL (`not_found` vs.
+  `client.environment`), and which mode misses it changes from run to run. **The difference between the two modes is noise, not a win.**
 - Rules alone are perfectly precise but cover only about half the tickets.
-- The hybrid's value is less the +1 ticket and more the **guarantees**. Exact codes like `insufficient_quota` can never be misfiled, and every answer passes code-level grounding checks before a person sees it.
-- The checks are not decoration: 9 of 61 first answers broke a rule (a step or link outside the runbook, an evidence quote not in the ticket, and so on) and were corrected by the retry.
+- The hybrid's value is **guarantees, not accuracy**. Exact codes like `insufficient_quota` are checked against a rule that is
+  never wrong on this set, and every answer passes code-level checks before a person sees it.
+- The checks are not decoration: 7–9 of 61 first answers per run broke a rule (a step or link outside the runbook, an evidence
+  quote not in the ticket, and so on) and were corrected by the retry.
 - 61 synthetic tickets is a small set. Treat these numbers as a regression baseline, not a production accuracy claim.
 
 **A finding from building the evals:** the first full runs failed in odd ways. Calls disappeared mid-run (Claude Code
@@ -102,7 +106,7 @@ Full report, with per-category numbers and every mistake: [evals/REPORT.md](eval
 git clone <this repo> && cd support-triage-assistant
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
-.venv/bin/pytest            # 23 tests, offline, about 1 s
+.venv/bin/pytest            # 53 tests, offline, about 1 s
 ```
 
 **2. Use the web UI**
@@ -198,7 +202,7 @@ runbooks/        12 Markdown runbooks, one per category
 web/index.html   single page, no build step; ticket-derived text is rendered with textContent only (no XSS)
 data/            build_dataset.py → tickets.jsonl (61 labeled synthetic tickets) and samples.json (UI)
 evals/run.py     ablation (rules vs. LLM vs. hybrid) + optional LLM judge → evals/REPORT.md
-tests/           23 offline tests: redaction, extraction, rule precision on the whole set, grounding, retry, incidents, API security
+tests/           53 offline tests: redaction, extraction, rule precision on the whole set, grounding, retry, incidents, API security
 ```
 
 **Tech stack:** Python 3.12+, Pydantic v2, FastAPI + Uvicorn, PyYAML, pytest, the Claude Code CLI (`claude -p`), and plain HTML/JS.
@@ -278,8 +282,8 @@ Short answers to practise. In an interview, expand each with a concrete example 
 
 **LLM and system design**
 
-6. **Why combine rules with an LLM instead of using only one?**
-   Rules are free, instant and certain for exact codes, but brittle on prose. LLMs handle messy text but can confuse look-alikes. The ablation in `evals/REPORT.md` shows each alone and the combination.
+6. **Why combine rules with an LLM, if the LLM alone scores about the same?**
+   Accuracy isn't the reason; the eval shows the difference is noise. Rules give *guarantees*: an exact code like `insufficient_quota` is checked against a rule that is never wrong, whatever the model does on a bad day or after a model upgrade. They also cost nothing and give the model a strong hint. Being honest about what the ablation does and doesn't show is part of the answer.
 7. **How do you stop the model inventing fixes or links?**
    The model may only cite runbook step ids. Code then checks:
    - the step ids exist,

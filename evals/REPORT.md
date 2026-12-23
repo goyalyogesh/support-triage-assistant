@@ -4,7 +4,7 @@
 
 | Metric | rules | llm | hybrid |
 |---|---|---|---|
-| Category accuracy | 54.1% | 98.4% | 100.0% |
+| Category accuracy | 54.1% | 100.0% | 98.4% |
 | Escalation accuracy | 54.1% | 100.0% | 100.0% |
 | 429 split (rate limit vs quota) | 7/10 | 10/10 | 10/10 |
 | Incident recall (outage + incident escalation) | 0/6 | 6/6 | 6/6 |
@@ -13,15 +13,15 @@
 | Forbidden promises in replies | 0 | 0 | 0 |
 | Secrets in replies | 0 | 0 | 0 |
 | Final answers failing grounding | 0 | 0 | 0 |
-| Needed the one retry | 0 | 9 | 9 |
+| Needed the one retry | 0 | 8 | 7 |
 | Flagged needs review | 0 | 0 | 0 |
 | Errors (model call failed) | 0 | 0 | 0 |
-| Latency avg / p95 | — | 7.3s / 14.5s | 7.3s / 14.0s |
-| API-equivalent cost (not billed on a subscription) | — | $1.07 | $0.99 |
+| Latency avg / p95 | — | 7.2s / 13.6s | 7.0s / 13.8s |
+| API-equivalent cost (not billed on a subscription) | — | $0.91 | $0.89 |
 
-**Reply quality (llm, LLM judge, 1-5, n=61):** correctness 4.41 · specificity 4.07 · tone 4.57
+**Reply quality (llm, LLM judge, 1-5, n=61):** correctness 4.34 · specificity 4.03 · tone 4.48
 
-**Reply quality (hybrid, LLM judge, 1-5, n=61):** correctness 4.38 · specificity 4.08 · tone 4.57
+**Reply quality (hybrid, LLM judge, 1-5, n=61):** correctness 4.38 · specificity 4.08 · tone 4.56
 
 ## Per-category accuracy
 
@@ -34,7 +34,7 @@
 | `quota.insufficient` | 3/5 | 5/5 | 5/5 |
 | `bad_request.context_length` | 4/5 | 5/5 | 5/5 |
 | `bad_request.invalid_params` | 4/5 | 5/5 | 5/5 |
-| `not_found.model_or_resource` | 0/5 | 4/5 | 5/5 |
+| `not_found.model_or_resource` | 0/5 | 5/5 | 4/5 |
 | `server.transient` | 0/5 | 5/5 | 5/5 |
 | `server.outage_suspected` | 0/6 | 6/6 | 6/6 |
 | `client.environment` | 3/5 | 5/5 | 5/5 |
@@ -55,7 +55,7 @@
 | `bad_request.context_length` | `needs_info` | 1 |
 | `bad_request.invalid_params` | `needs_info` | 1 |
 
-## Mistakes: llm
+## Mistakes: hybrid
 
 | Expected | Got | Count |
 |---|---|---|
