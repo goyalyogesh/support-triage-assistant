@@ -85,3 +85,14 @@ def test_redaction_covers_bypasses_and_more_secret_types(text, kind):
 def test_safe_ids_are_not_redacted():
     text = "req_7f3a9c21b8e44d10 org-a1b2c3d4e5f6 proj_staging01 file-AbC123xyz max_tokens=4096 tokens per min (TPM)"
     assert redact(text) == (text, {})
+
+
+@pytest.mark.parametrize("text, leaked", [
+    ('{\\"api_key\\": \\"abc123def456\\"}', "abc123def456"),          # escaped JSON quotes
+    ('password="my long pass phrase"', "my long pass phrase"),       # quoted value with spaces
+    ("user_password: s3cr3tValue", "s3cr3tValue"),                   # prefix before the name
+    ("SLACK=xoxb-1-2", "xoxb-1-2"),                                   # short token: backstop second pass removes it
+])
+def test_secret_values_in_odd_formats_are_removed(text, leaked):
+    out, _ = redact(text)
+    assert leaked not in out and find_secrets(out) == [], out

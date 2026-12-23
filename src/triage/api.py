@@ -9,6 +9,7 @@ from . import ROOT
 from .batch import triage_batch
 from .llm.base import LLMError, get_llm
 from .pipeline import triage
+from .redact import RedactionError
 
 app = FastAPI(title="Support Triage Assistant", docs_url="/api/docs")
 ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
@@ -40,6 +41,8 @@ class BatchIn(BaseModel):
 def triage_one(body: TicketIn):
     try:
         return triage(body.text, get_llm()).model_dump(mode="json")
+    except RedactionError:
+        return JSONResponse({"detail": "a secret could not be removed safely; nothing was sent to the model"}, status_code=422)
     except LLMError as e:
         return JSONResponse({"detail": str(e)}, status_code=502)
 

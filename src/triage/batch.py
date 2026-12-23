@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 
 from .llm.base import LLM
 from .models import Category, Escalation, TriageResult
-from .pipeline import triage
+from .pipeline import error_result, triage
 
 SERVER = {Category.server_transient, Category.server_outage}
 MIN_TICKETS = 3
@@ -41,13 +41,18 @@ def find_incident(results: list[TriageResult]) -> list[int]:
 
 def triage_batch(items: list[tuple[str | None, str]], llm: LLM, workers: int = 4,
                  use_rules: bool = True) -> tuple[list[TriageResult], list[int]]:
+    def one(it, **kw):
+        try:   # one bad ticket must not sink the whole queue
+            return triage(it[1], llm, ticket_id=it[0], use_rules=use_rules, **kw)
+        except Exception as e:  # noqa: BLE001
+            return error_result(it[1], e, it[0])
+
     with ThreadPoolExecutor(workers) as ex:
-        results = list(ex.map(lambda it: triage(it[1], llm, ticket_id=it[0], use_rules=use_rules), items))
+        results = list(ex.map(one, items))
     incident = find_incident(results)
     ctx = f"{len(incident)} tickets with server errors arrived within {int(WINDOW.total_seconds() // 60)} minutes."
     for i in incident:
         if results[i].out.category != Category.server_outage or results[i].out.escalation != Escalation.incident:
-            results[i] = triage(items[i][1], llm, ticket_id=items[i][0], forced=Category.server_outage, context=ctx,
-                                use_rules=use_rules)
+            results[i] = one(items[i], forced=Category.server_outage, context=ctx)
         results[i].flags.append(f"Part of a suspected incident: {ctx}")
     return results, incident

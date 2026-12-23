@@ -8,7 +8,7 @@ from .extract import extract
 from .grounding import check
 from .llm.base import LLM
 from .models import Category, TriageOut, TriageResult
-from .redact import find_secrets, redact
+from .redact import RedactionError, find_secrets, redact
 from .rules import apply_rules
 from .runbooks import as_prompt, load
 
@@ -49,7 +49,8 @@ def triage(text: str, llm: LLM, ticket_id: str | None = None, forced: Category |
     if forced:
         payload["forced_category"] = forced.value
         payload["batch_context"] = context
-    assert not find_secrets(json.dumps(payload)), "redaction failed: secret in LLM payload"
+    if leaked := find_secrets(json.dumps(payload)):
+        raise RedactionError(f"secret survived redaction: {leaked}")
 
     out, meta = llm.complete_meta(system, json.dumps(payload), TriageOut)
     cost = meta.get("cost_usd") or 0.0
@@ -76,3 +77,14 @@ def triage(text: str, llm: LLM, ticket_id: str | None = None, forced: Category |
                                       if st.step_id in books[out.category].steps},
                         needs_review=bool(problems) or out.confidence < 0.6, flags=flags,
                         backend=llm.backend.name, cost_usd=cost, latency_ms=int((time.monotonic() - t0) * 1000))
+
+
+def error_result(text: str, err: Exception, ticket_id: str | None = None) -> TriageResult:
+    """A fail-closed result for a ticket that couldn't be triaged: a person must handle it."""
+    clean, redactions = redact(text)
+    out = TriageOut(category=Category.needs_info, confidence=0.0, evidence=[], root_cause="Not triaged (error).",
+                    fix_steps=[], escalation="needs_info", escalation_reason="automatic triage failed",
+                    questions_for_customer=[], reply="")
+    return TriageResult(ticket_id=ticket_id, redacted_text=clean, redactions=redactions, signals=extract(clean),
+                        rule=None, out=out, grounding_problems=[f"triage failed: {type(err).__name__}: {str(err)[:200]}"],
+                        attempts=0, needs_review=True, flags=["Automatic triage failed; handle this ticket manually."])

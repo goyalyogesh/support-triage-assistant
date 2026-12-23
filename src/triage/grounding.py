@@ -21,9 +21,13 @@ PROMISES = re.compile(
     r"|\bwe(?:'ll|\s+will|\s+can|\s+are\s+going\s+to)\s+(?:\w+\s+){0,2}(?:give|issue|add|grant|apply|provide|offer|send|credit)\w*\b[^.!?\n]{0,30}\bcredits?\b"
     r"|\byou(?:'ll|\s+will)\s+(?:receive|get|be\s+given)\b[^.!?\n]{0,30}\bcredits?\b",
     re.I)
-URL = re.compile(r"\bhttps?://[^\s)\]>\"'`,]+", re.I)
+URL = re.compile(r"(?:\b[a-z][a-z0-9+.-]*:)?//\S+", re.I)          # any scheme or scheme-relative, up to whitespace
+API_OK = re.compile(r"^https://api\.openai\.com(?:/v1(?:/[\w./-]*)?)?$")
+TRAIL = "\"'`)]}>.,;:!?"
 TLDS = r"com|net|org|io|ai|dev|co|app|xyz|info|biz|me|ly|link|site|online|top|ru|cn|tk|gg|sh|to|us|uk|ca|de"
-BARE_HOST = re.compile(rf"(?<![\w@./-])(?:www\.)?(?:[a-z0-9-]+\.)+(?:{TLDS})\b(?![\w-])", re.I)
+# Bare hosts: every www.* host whatever its ending, plus dotted names ending in a common TLD.
+# (Code-like tokens such as main.py or asyncio.gather don't end in these.)
+BARE_HOST = re.compile(rf"(?<![\w@./-])(?:www\.[a-z0-9.-]+[a-z0-9]|(?:[a-z0-9-]+\.)+(?:{TLDS}))\b(?![\w-])", re.I)
 ALWAYS_OK_HOSTS = {"status.openai.com", "api.openai.com", "platform.openai.com", "help.openai.com", "openai.com"}
 
 
@@ -31,9 +35,31 @@ def _norm(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip().lower()
 
 
-def _canon(url: str) -> str:
-    p = urlsplit(url.rstrip(".,;:!?"))
-    return f"{p.scheme.lower()}://{(p.hostname or '').lower()}{p.path.rstrip('/')}"
+def _link_problem(url: str, allowed_urls: set[str]) -> str | None:
+    """None if the link is allowed, else why not. Fails closed on anything odd."""
+    url = url.rstrip(TRAIL)
+    if "\\" in url or re.search(r"[\x00-\x1f\x7f]", url):
+        return "link contains backslashes or control characters"
+    try:
+        p = urlsplit(url)
+        port = p.port
+    except ValueError:
+        return "malformed link"
+    if p.scheme.lower() != "https":
+        return "link is not https"
+    if "@" in p.netloc or port not in (None, 443):
+        return "link has userinfo or a non-default port"
+    canon = f"https://{(p.hostname or '').lower()}{p.path.rstrip('/')}"
+    if p.query or p.fragment:
+        canon += "?"   # runbook links have no query or fragment, so these never match
+    if canon in allowed_urls or API_OK.match(canon):
+        return None
+    return "link not in runbook"
+
+
+def _canon_link(url: str) -> str:
+    p = urlsplit(url)
+    return f"https://{(p.hostname or '').lower()}{p.path.rstrip('/')}"
 
 
 def _text_fields(out: TriageOut) -> list[tuple[str, str]]:
@@ -62,14 +88,12 @@ def check(out: TriageOut, books: dict[Category, Runbook], ticket: str, rule: Rul
     if out.category == Category.needs_info and out.escalation != Escalation.needs_info:
         problems.append("escalation: needs_info tickets must escalate as needs_info")
 
-    allowed_urls = {_canon(l) for l in rb.links} | {"https://status.openai.com"}
+    allowed_urls = {_canon_link(l) for l in rb.links} | {"https://status.openai.com"}
     allowed_hosts = {urlsplit(l).hostname for l in rb.links} | ALWAYS_OK_HOSTS
     for name, text in _text_fields(out):
         for url in URL.findall(text):
-            c = _canon(url)
-            # API endpoints in example commands (e.g. curl https://api.openai.com/v1/models) are fine
-            if c not in allowed_urls and urlsplit(c).hostname != "api.openai.com":
-                problems.append(f"{name}: link not in runbook {rb.id.value}: {url}")
+            if why := _link_problem(url, allowed_urls):
+                problems.append(f"{name}: {why} ({rb.id.value}): {url[:80]}")
         for host in BARE_HOST.findall(URL.sub(" ", text)):
             h = host.lower().removeprefix("www.")
             if h not in allowed_hosts:

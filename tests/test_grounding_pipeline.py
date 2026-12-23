@@ -167,3 +167,39 @@ def test_normal_replies_are_not_flagged(reply):
 def test_result_shows_original_runbook_text_for_each_step():
     r = triage(QUOTA, LLM(FakeBackend()))
     assert r.step_sources and all(sid.startswith("quota.insufficient#") for sid in r.step_sources)
+
+
+@pytest.mark.parametrize("link, why", [
+    ("https://platform.openai.com@evil.example/x", "userinfo"),
+    ("https://evil.example\\@platform.openai.com/docs", "backslashes"),
+    ("https://platform.openai.com:8443/docs/guides/error-codes", "non-default port"),
+    ("http://status.openai.com", "not https"),
+    ("//evil.example/fix", "not https"),
+    ("https://api.openai.com.evil.example/v1/models", "not in runbook"),
+    ("https://platform.openai.com/docs/guides/error-codes?next=https%3A%2F%2Fevil.example", "not in runbook"),
+    ("https://[::1/docs", "malformed"),
+    ('https://platform.openai.com/docs/guides/error-codes"@evil.example', "not in runbook"),   # '@' after a quote is path, still rejected
+])
+def test_link_tricks_fail_closed(link, why):
+    probs = check(out(reply=f"See {link} please. OpenAI Support"), BOOKS, QUOTA, None)
+    assert any(why in p for p in probs), probs
+
+
+def test_www_hosts_are_flagged_whatever_the_ending():
+    assert any("unexpected domain" in p for p in check(out(reply="Visit www.evil.blog now"), BOOKS, QUOTA, None))
+
+
+def test_allowed_links_still_pass():
+    reply = ("See https://platform.openai.com/docs/guides/error-codes, https://status.openai.com/ and "
+             "curl https://api.openai.com/v1/models. OpenAI Support")
+    assert check(out(reply=reply), BOOKS, QUOTA, None) == []
+
+
+def test_one_failing_ticket_does_not_sink_the_batch():
+    def flaky(system, data):
+        if "boom" in data["ticket"]:
+            raise ValueError("model exploded")
+        return FakeBackend().raw(system, __import__("json").dumps(data), {}, "x")[0]
+    results, _ = triage_batch([("1", QUOTA), ("2", "boom")], LLM(FakeBackend(flaky)), workers=1)
+    assert results[0].out.category == Category.quota_insufficient and not results[0].needs_review
+    assert results[1].needs_review and "triage failed" in results[1].grounding_problems[0]

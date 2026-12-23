@@ -21,8 +21,9 @@ PATTERNS: list[tuple[str, re.Pattern, int]] = [
     ("bearer", re.compile(r"(?i)(bearer\s+)(?!\[REDACTED)[A-Za-z0-9._~+/=-]{16,}"), 1),
     ("basic_auth", re.compile(r"(?i)(basic\s+)(?!\[REDACTED)[A-Za-z0-9+/]{12,}={0,2}"), 1),
     # key=value / key: value for secret-looking names (OPENAI_API_KEY=..., "password": "...", token: ...)
-    ("secret_value", re.compile(r"""(?i)((?<![a-z])(?:api[-_]?key|secret|access[-_]?token|token|password|passwd)["']?\s*[:=]\s*["']?)"""
-                                r"""(?!\[REDACTED)([^\s"',;}{]{6,})"""), 1),
+    # key=value / key: value for secret-looking names. Handles JSON, escaped quotes (\\") and quoted values with spaces.
+    ("secret_value", re.compile(r"""(?i)((?:api[-_]?key|secret|access[-_]?token|token|password|passwd)\\*["']?\s*[:=]\s*)"""
+                                r"""(?:(\\*["'])(?!\[REDACTED)(.{4,}?)\2|(?!\\*["'])(?!\[REDACTED)([^\s,;}{]{6,}))"""), 1),
     ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), 0),
     ("phone", re.compile(r"(?<![\w-])(?:\+?1[ .-]?)?\(?\d{3}\)?[ .-]\d{3}[ .-]\d{4}(?![\w-])"), 0),
 ]
@@ -37,7 +38,14 @@ BACKSTOP: list[tuple[str, re.Pattern]] = [
     ("private_key", re.compile(r"PRIVATE KEY-----")),
     ("bearer", re.compile(r"(?i)bearer\s+(?!\[REDACTED)[A-Za-z0-9._~+/=-]{12,}")),
     ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+")),
+    ("secret_value", re.compile(r"(?i)(?:api[-_]?key|secret|access[-_]?token|password|passwd)\\*[\"']?\s*[:=]\s*\\*[\"']?(?!\[REDACTED)[^\s\"',;}{\\]{6,}")),
+    ("basic_auth", re.compile(r"(?i)\bbasic\s+(?!\[REDACTED)[A-Za-z0-9+/]{12,}")),
+    ("url_userinfo", re.compile(r"(?i)https?://(?!\[REDACTED)[^/\s@]+:[^/\s@]+@")),
 ]
+
+
+class RedactionError(RuntimeError):
+    """A secret survived redaction. Fail closed: nothing is sent to the model."""
 
 
 def redact(text: str) -> tuple[str, dict[str, int]]:
@@ -47,6 +55,12 @@ def redact(text: str) -> tuple[str, dict[str, int]]:
             counts[kind] = counts.get(kind, 0) + 1
             return (m.group(keep) if keep else "") + f"[REDACTED_{kind.upper()}]"
         text = pat.sub(sub, text)
+    # Second pass: anything the looser backstop still sees is removed too, so "detected" always implies "redacted".
+    for kind, pat in BACKSTOP:
+        def sub2(m: re.Match, kind=kind) -> str:
+            counts[kind] = counts.get(kind, 0) + 1
+            return f"[REDACTED_{kind.upper()}]"
+        text = pat.sub(sub2, text)
     return text, counts
 
 
