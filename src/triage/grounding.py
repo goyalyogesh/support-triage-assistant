@@ -41,8 +41,10 @@ def bare_hosts(text: str) -> list[str]:
     out = []
     for m in DOTTED.finditer(text):
         labels = m.group(0).lower().split(".")
-        if labels[0] == "www" or labels[-1] in TLD_SET:
-            out.append(m.group(0))
+        if labels[0] == "www":
+            out.append(".".join(labels))
+        # Every prefix ending in a listed TLD is a host: "evil.com.Then" or "evil.com.x" still yields evil.com.
+        out += [".".join(labels[:i + 1]) for i in range(1, len(labels)) if labels[i] in TLD_SET]
     return out
 ALWAYS_OK_HOSTS = {"status.openai.com", "api.openai.com", "platform.openai.com", "help.openai.com", "openai.com"}
 

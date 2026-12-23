@@ -28,14 +28,13 @@ PATTERNS: list[tuple[str, re.Pattern, int]] = [
     ("slack_token", re.compile(r"xox[abprs]-[A-Za-z0-9-]+"), 0),
     ("jwt", re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"), 0),
     ("aws_key", re.compile(r"AKIA[0-9A-Z]{12,}"), 0),
-    # Anchored on "://" (or ":\\"), not the scheme, so "-xhttp://u:p@h" and "1https://u:p@h" are caught.
-    ("url_userinfo", re.compile(r"(:[\\/]{1,5})[^/\s:@]{0,256}:[^/\s@]{1,2048}(?=@)"), 1),
     ("bearer", re.compile(r"(?i)(bearer\s+)(?!\[REDACTED)[A-Za-z0-9._~+/=-]{12,}"), 1),
     ("basic_auth", re.compile(r"(?i)(basic\s+)(?!\[REDACTED)[A-Za-z0-9+/]{12,}={0,2}"), 1),
     # name=value / name: value -> redact to the END OF THE LINE. Over-redaction is fine; parsing quotes isn't worth the risk.
     # Skipped only when the whole rest of the line is already a single placeholder.
     ("secret_value", re.compile(rf"(?im)({_ASSIGN})(?!\s{{0,200}}\[REDACTED_[A-Z_]{{1,30}}\][ \t]*$)[^\r\n]+"), 1),
-    ("email", re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}\b"), 0),
+    # The lookbehind allows one start per run, so the unbounded local part stays linear and is consumed whole.
+    ("email", re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}\b"), 0),
     ("phone", re.compile(r"(?<![\w-])(?:\+?1[ .-]?)?\(?\d{3}\)?[ .-]\d{3}[ .-]\d{4}(?![\w-])"), 0),
 ]
 
@@ -45,7 +44,7 @@ SECOND_PASS: list[tuple[str, re.Pattern]] = [
     ("github_token", re.compile(r"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]*")),
     ("slack_token", re.compile(r"xox[abprs]-[A-Za-z0-9-]*")),
     ("jwt", re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*")),
-    ("email", re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}\.[A-Za-z0-9.-]{1,253}")),
+    ("email", re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]{1,63}\.[A-Za-z0-9.-]{1,253}")),
 ]
 
 # Detection only (may match just a prefix or a marker). Safe ids (req_, org-, proj_, file-) never match.
@@ -58,7 +57,6 @@ BACKSTOP: list[tuple[str, re.Pattern]] = [
     ("private_key", re.compile(r"PRIVATE KEY")),
     ("bearer", re.compile(r"(?i)bearer\s+(?!\[REDACTED)[A-Za-z0-9._~+/=-]{12,}")),
     ("basic_auth", re.compile(r"(?i)\bbasic\s+(?!\[REDACTED)[A-Za-z0-9+/]{12,}")),
-    ("url_userinfo", re.compile(r":[\\/]{1,5}(?!\[REDACTED)[^/\s@]{0,256}:[^/\s@]{1,2048}@")),
     # On a secret assignment line, anything but one lone placeholder counts as a leak.
     ("secret_value", re.compile(rf"(?im){_ASSIGN}(?!\s{{0,200}}\[REDACTED_[A-Z_]{{1,30}}\][ \t]*$)[^\s]")),
     ("email", re.compile(r"[A-Za-z0-9._%+-]@[A-Za-z0-9-]{1,63}\.")),
@@ -100,8 +98,40 @@ def _high_entropy(text: str, counts: dict[str, int]) -> str:
     return TOKENISH.sub(sub, text)
 
 
+URL_SEP = re.compile(r":[\\/]+")
+AUTHORITY = re.compile(r"[^/\s]*")
+USERINFO_DONE = "[REDACTED_URL_USERINFO]"
+
+
+def _userinfo_spans(text: str) -> list[tuple[int, int]]:
+    """Userinfo of every "scheme://userinfo@host" (colon or not, any scheme, glued to anything).
+    Like a browser: the authority runs to the next '/' or whitespace and userinfo ends at its LAST '@'.
+    Linear: a separator inside an authority already scanned is skipped, so no character is scanned twice."""
+    spans, done = [], 0
+    for m in URL_SEP.finditer(text):
+        if m.start() < done:
+            continue
+        end = AUTHORITY.match(text, m.end()).end()
+        done = end
+        at = text.rfind("@", m.end(), end)
+        if at > m.end():
+            spans.append((m.end(), at))
+    return spans
+
+
+def _redact_userinfo(text: str, counts: dict[str, int]) -> str:
+    parts, last = [], 0
+    for a, b in _userinfo_spans(text):
+        if text[a:b] != USERINFO_DONE:
+            counts["url_userinfo"] = counts.get("url_userinfo", 0) + 1
+        parts += [text[last:a], USERINFO_DONE]
+        last = b
+    return "".join(parts) + text[last:]
+
+
 def redact(text: str) -> tuple[str, dict[str, int]]:
     counts: dict[str, int] = {}
+    text = _redact_userinfo(text, counts)
     for kind, pat, keep in PATTERNS:
         text = _apply(text, counts, kind, pat, keep)
     for kind, pat in SECOND_PASS:
@@ -114,4 +144,7 @@ def redact(text: str) -> tuple[str, dict[str, int]]:
 
 def find_secrets(text: str) -> list[str]:
     """Kinds of secrets (or secret fragments) still present. Detection only; used as the final gate."""
-    return sorted({kind for kind, pat in BACKSTOP if pat.search(text)})
+    found = {kind for kind, pat in BACKSTOP if pat.search(text)}
+    if any(text[a:b] != USERINFO_DONE for a, b in _userinfo_spans(text)):
+        found.add("url_userinfo")
+    return sorted(found)

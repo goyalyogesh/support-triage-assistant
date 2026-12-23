@@ -240,3 +240,33 @@ def test_long_email_local_part_fails_closed_or_redacts():
     except RedactionError:
         return
     assert "@example.com" not in out
+
+
+ADVERSARIAL_2 = [":\\", ":\\a", ":/a:", "://a@", "a@", "://a:b@x/"]
+
+
+@pytest.mark.parametrize("unit", ADVERSARIAL_2)
+def test_userinfo_and_email_scans_stay_fast(unit):
+    text = (unit * (20_000 // len(unit) + 1))[:20_000]
+    start = time.perf_counter()
+    try:
+        redact(text)
+    except RedactionError:
+        pass
+    find_secrets(text)
+    assert time.perf_counter() - start < 2.0
+
+
+def test_long_email_local_part_is_removed_entirely():
+    local = "a" * 80
+    out, _ = redact(f"mail {local}@example.com")
+    assert "a" * 10 not in out and "example.com" not in out
+
+
+@pytest.mark.parametrize("text", ["clone https://ghtoken123abc@github.com/x", "redis://:pw\\x@cache:6379",
+                                  "proxy -xhttp://u:p@h:8080", "http://a@b:c@host/"])
+def test_url_userinfo_without_colon_or_with_backslash_or_at(text):
+    out, _ = redact(text)
+    assert "[REDACTED_URL_USERINFO]@" in out
+    for frag in ("ghtoken123abc", "pw\\x", "u:p", "b:c"):
+        assert frag not in out

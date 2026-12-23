@@ -247,3 +247,9 @@ def test_bare_domain_has_no_length_or_label_limit(text):
 def test_glued_scheme_is_still_a_link(text):
     from triage.grounding import URL
     assert URL.findall(text)
+
+
+@pytest.mark.parametrize("text", ["read evil.com.Then retry", "see evil.com.x now", "www.evil.com.zz"])
+def test_domain_hidden_mid_run_is_found(text):
+    from triage.grounding import bare_hosts
+    assert "evil.com" in [h.removeprefix("www.") for h in bare_hosts(text)]
