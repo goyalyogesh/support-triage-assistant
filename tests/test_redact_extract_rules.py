@@ -104,8 +104,6 @@ from triage.redact import RedactionError  # noqa: E402
 @pytest.mark.parametrize("text, body", [
     ("github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz", "abcdefghijklmnopqrstuvwxyz"),   # whole token, not just prefix
     ("token is xoxp-1234-5678-abcdefSECRETtail", "SECRETtail"),
-    ("MIIEowIBAAKCAQEAsecretbase64line0000\nMIIEowIBAAKCAQEAsecretbase64line1111\n-----END RSA PRIVATE KEY-----",
-     "secretbase64line"),                                                                         # END-only fragment
     ('DB_TOKEN="abcd1234efgh', "abcd1234efgh"),                                                  # unterminated quote
     ("password='hunter2hunter2\" trailing", "hunter2hunter2"),                                   # mismatched quotes
     ("https:/\\admin:pw123456@gw.example.com", "pw123456"),                                      # odd scheme slashes
@@ -123,4 +121,35 @@ def test_unremovable_fragment_fails_closed():
 
 def test_max_tokens_and_token_counts_are_not_secrets():
     text = "max_tokens=4096, max_completion_tokens: 2000, tokens per min (TPM): Limit 30000"
+    assert redact(text) == (text, {})
+
+
+@pytest.mark.parametrize("text", [
+    "MIIEowIBAAKCAQEAsecretbase64line0000\nMIIEowIBAAKCAQEAsecretbase64line1111\n-----END RSA PRIVATE KEY-----",
+    "MIIEowIBAAKCAQEAsecretbase64line0000\nshortlast==\n-----END PRIVATE KEY-----",          # short final line
+    '"-----END PRIVATE KEY-----\\n"',                                                           # escaped/quoted fragment
+])
+def test_private_key_fragments_without_begin_fail_closed(text):
+    with pytest.raises(RedactionError):
+        redact(text)
+
+
+@pytest.mark.parametrize("text, body", [
+    ("https://:onlypassword@gw.example.com", "onlypassword"),                  # empty username
+    ("https://user:pa\\ss123@gw", "ss123"),                                   # backslash in password, dotless host
+    ("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY", "wJalrXUtnFEMI"),
+    ("secret_key: s3cr3t-value-here", "s3cr3t-value"),
+    ('{"client_secret": "a\\"b\\"c-secret-tail"}', "secret-tail"),          # escaped quotes inside value
+    ("passphrase = correct horse battery staple", "battery staple"),
+    ("credentials: user=bob pass=Tr0ub4dor", "Tr0ub4dor"),
+    ("vendor_x: Zq8vN2mP4kL7wR1tY6uI3oE9aS5dF0gHjK", "Zq8vN2mP4kL7wR1t"),        # unknown name: entropy layer
+])
+def test_more_secret_shapes_are_removed(text, body):
+    out, _ = redact(text)
+    assert body not in out, out
+
+
+def test_entropy_layer_keeps_openai_ids_and_plain_text():
+    text = ("req_7f3a9c21b8e44d10aa11bb22cc33dd44ee55 chatcmpl-AbC123dEf456GhI789jKl012MnO345 "
+            "https://platform.openai.com/docs/guides/error-codes/api-errors")
     assert redact(text) == (text, {})

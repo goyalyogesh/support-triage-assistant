@@ -23,13 +23,13 @@ PROMISES = re.compile(
     re.I)
 # Link candidates the way browsers read them: any "scheme:" followed by slashes OR backslashes, or a
 # scheme-relative "//host" / "\\host". Taken up to whitespace, then validated strictly.
-URL = re.compile(r"(?:\b[a-z][a-z0-9+.-]*:[\\/]+|(?<![\w:])[\\/]{2,})\S+", re.I)
+URL = re.compile(r"(?:[a-z][a-z0-9+.-]*:[\\/]+|[\\/]{2,}|https?:(?![\\/]))\S+", re.I)
 API_OK = re.compile(r"^https://api\.openai\.com(?:/v1(?:/[\w./-]*)?)?$")
 TRAIL = "\"'`)]}>.,;:!?"
 TLDS = r"com|net|org|io|ai|dev|co|app|xyz|info|biz|me|ly|link|site|online|top|ru|cn|tk|gg|sh|to|us|uk|ca|de"
 # Bare hosts: every www.* host whatever its ending, plus dotted names ending in a common TLD.
 # (Code-like tokens such as main.py or asyncio.gather don't end in these.)
-BARE_HOST = re.compile(rf"(?<![\w@.-])(?:www\.[a-z0-9.-]+[a-z0-9]|(?:[a-z0-9-]+\.)+(?:{TLDS}))\b(?![\w-])", re.I)
+BARE_HOST = re.compile(rf"(?<![A-Za-z0-9@.-])(?:www\.[a-z0-9.-]+[a-z0-9]|(?:[a-z0-9-]+\.)+(?:{TLDS}))\b(?![\w-])", re.I)
 ALWAYS_OK_HOSTS = {"status.openai.com", "api.openai.com", "platform.openai.com", "help.openai.com", "openai.com"}
 
 

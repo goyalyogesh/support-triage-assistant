@@ -223,3 +223,9 @@ def test_api_rejects_unredactable_ticket_without_calling_model():
 def test_batch_withholds_unredactable_ticket():
     results, _ = triage_batch([("1", QUOTA), ("2", "----BEGIN PRIVATE KEY----- broken\nabc")], LLM(FakeBackend()), workers=1)
     assert results[1].needs_review and "withheld" in results[1].redacted_text
+
+
+@pytest.mark.parametrize("reply", ["Go to _https://evil.blog now", "访问https://evil.blog", "Use https:evil.blog",
+                                   "See x//evil.blog/a", "Visit 访问evil.com now", "Visit _evil.com now"])
+def test_links_and_hosts_without_word_boundaries_are_caught(reply):
+    assert check(out(reply=reply + ". OpenAI Support"), BOOKS, QUOTA, None), reply

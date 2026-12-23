@@ -106,7 +106,7 @@ Full report, with per-category numbers and every mistake: [evals/REPORT.md](eval
 git clone <this repo> && cd support-triage-assistant
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
-.venv/bin/pytest            # 85 tests, offline, about 1 s
+.venv/bin/pytest            # 102 tests, offline, about 1 s
 ```
 
 **2. Use the web UI**
@@ -202,7 +202,7 @@ runbooks/        12 Markdown runbooks, one per category
 web/index.html   single page, no build step; ticket-derived text is rendered with textContent only (no XSS)
 data/            build_dataset.py → tickets.jsonl (61 labeled synthetic tickets) and samples.json (UI)
 evals/run.py     ablation (rules vs. LLM vs. hybrid) + optional LLM judge → evals/REPORT.md
-tests/           85 offline tests: redaction, extraction, rule precision on the whole set, grounding, retry, incidents, API security
+tests/           102 offline tests: redaction, extraction, rule precision on the whole set, grounding, retry, incidents, API security
 ```
 
 **Tech stack:** Python 3.12+, Pydantic v2, FastAPI + Uvicorn, PyYAML, pytest, the Claude Code CLI (`claude -p`), and plain HTML/JS.
@@ -234,6 +234,17 @@ failure mode and no value. Classifying and drafting in the same call means the r
 verified after the call. One retry with the exact problems; then a human flag.
 
 **Tickets are untrusted input.** They're sent as data, the model has no tools, and injection attempts are in the eval set.
+
+**Links in replies come only from runbooks, never from the ticket.** If a reply could echo hosts from the ticket, an injected
+ticket could plant a phishing link in a draft that looks official. The cost: when a customer mentions their own gateway URL,
+the first draft that repeats it fails the check, and the retry rephrases it ("your gateway"). That's a deliberate trade-off.
+
+**Secrets: three layers, failing closed.**
+1. Precise patterns remove known secret formats.
+2. A second pass catches anything long and random-looking, with no secret name needed (OpenAI ids like `req_…` are kept).
+3. A detection-only gate runs last. If anything secret-like is still recognisable, such as a private-key fragment, the ticket is withheld and the model is never called.
+
+Values after names like `password` or `client_secret` are redacted to the end of the line. Over-redacting is acceptable; leaking isn't.
 
 **Incidents are a queue-level signal.** One ticket can't tell an outage from a blip; a cluster can.
 
