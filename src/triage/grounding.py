@@ -23,13 +23,27 @@ PROMISES = re.compile(
     re.I)
 # Link candidates the way browsers read them: any "scheme:" followed by slashes OR backslashes, or a
 # scheme-relative "//host" / "\\host". Taken up to whitespace, then validated strictly.
-URL = re.compile(r"(?:(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,30}:[\\/]+|[\\/]{2,}|https?:(?![\\/]))\S+", re.I)
+# No lookbehind: a scheme glued to other text ("-https:/x", "1ftp://x") is still a link to a browser.
+# Every alternative is bounded or single-class, so the scan stays linear.
+URL = re.compile(r"(?:https?:[\\/]*|[a-z][a-z0-9+.-]{0,30}:[\\/]+|[\\/]{2,})\S+", re.I)
 API_OK = re.compile(r"^https://api\.openai\.com(?:/v1(?:/[\w./-]*)?)?$")
 TRAIL = "\"'`)]}>.,;:!?"
 TLDS = r"com|net|org|io|ai|dev|co|app|xyz|info|biz|me|ly|link|site|online|top|ru|cn|tk|gg|sh|to|us|uk|ca|de"
-# Bare hosts: every www.* host whatever its ending, plus dotted names ending in a common TLD.
-# (Code-like tokens such as main.py or asyncio.gather don't end in these.)
-BARE_HOST = re.compile(rf"(?<![A-Za-z0-9@.-])(?:www\.[a-z0-9.-]{{0,250}}[a-z0-9]|(?:[a-z0-9-]{{1,63}}\.){{1,10}}(?:{TLDS}))(?![A-Za-z0-9-])", re.I)
+TLD_SET = set(TLDS.split("|"))
+# Dotted runs with no length or label-count limit (labels are one class split by '.', so matching is
+# linear). Which runs are hosts is decided in code: every www.* name, plus names ending in a common TLD.
+# (Code-like tokens such as main.py or asyncio.gather don't end in these.) ASCII-only boundaries, so a
+# domain next to CJK text or '_' is still found.
+DOTTED = re.compile(r"(?<![A-Za-z0-9@.-])[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+
+
+def bare_hosts(text: str) -> list[str]:
+    out = []
+    for m in DOTTED.finditer(text):
+        labels = m.group(0).lower().split(".")
+        if labels[0] == "www" or labels[-1] in TLD_SET:
+            out.append(m.group(0))
+    return out
 ALWAYS_OK_HOSTS = {"status.openai.com", "api.openai.com", "platform.openai.com", "help.openai.com", "openai.com"}
 
 
@@ -98,7 +112,7 @@ def check(out: TriageOut, books: dict[Category, Runbook], ticket: str, rule: Rul
         for url in URL.findall(text):
             if why := _link_problem(url, allowed_urls):
                 problems.append(f"{name}: {why} ({rb.id.value}): {url[:80]}")
-        for host in BARE_HOST.findall(URL.sub(" ", text)):
+        for host in bare_hosts(URL.sub(" ", text)):
             h = host.lower().removeprefix("www.")
             if h not in allowed_hosts:
                 problems.append(f"{name}: unexpected domain '{host}'")

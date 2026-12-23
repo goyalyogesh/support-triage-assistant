@@ -13,11 +13,12 @@ import re
 # One shared list of secret-looking field names, so the redactor and the backstop can't drift apart.
 # "token" matches DB_TOKEN= / token: but not max_tokens= (plural) or "tokens per min".
 # Every repetition is bounded and every split is unambiguous: an earlier "secret(?:[-_]?[a-z]+){0,2}"
-# backtracked catastrophically and hung for minutes on "secret" * 3333 (see test_redact_is_linear_time).
-SECRET_NAMES = (r"api[-_]?key|(?:secret[-_]?)?access[-_]?key|secret(?:[-_][a-z0-9]{1,20}){0,2}"
-                r"|secret(?:key|token|accesskey)|private[-_]?key|access[-_]?token"
+# backtracked catastrophically and hung for minutes on "secret" * 3333 (see test_regexes_stay_fast_on_max_size_adversarial_input).
+# "secret" + one single-class bounded run covers secret_key, SecretString, secretValue, secrets...
+SECRET_NAMES = (r"api[-_]?key|access[-_]?key|secret[a-z0-9_-]{0,40}|private[-_]?key|access[-_]?token"
                 r"|token|password|passwd|pwd|passphrase|credentials?|client[-_]?secret")
-_ASSIGN = rf"(?:{SECRET_NAMES})\\*[\"']?[ \t]{{0,20}}[:=][ \t]{{0,20}}"
+# Whitespace (newlines included) is bounded, so "password:\n  value" and wide alignment are covered.
+_ASSIGN = rf"(?:{SECRET_NAMES})\\*[\"']?\s{{0,200}}[:=]\s{{0,200}}"
 
 PATTERNS: list[tuple[str, re.Pattern, int]] = [
     ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"), 0),
@@ -27,13 +28,14 @@ PATTERNS: list[tuple[str, re.Pattern, int]] = [
     ("slack_token", re.compile(r"xox[abprs]-[A-Za-z0-9-]+"), 0),
     ("jwt", re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"), 0),
     ("aws_key", re.compile(r"AKIA[0-9A-Z]{12,}"), 0),
-    ("url_userinfo", re.compile(r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,20}:[\\/]{1,5})[^/\s:@]{0,256}:[^/\s@]{1,256}(?=@)"), 1),
+    # Anchored on "://" (or ":\\"), not the scheme, so "-xhttp://u:p@h" and "1https://u:p@h" are caught.
+    ("url_userinfo", re.compile(r"(:[\\/]{1,5})[^/\s:@]{0,256}:[^/\s@]{1,2048}(?=@)"), 1),
     ("bearer", re.compile(r"(?i)(bearer\s+)(?!\[REDACTED)[A-Za-z0-9._~+/=-]{12,}"), 1),
     ("basic_auth", re.compile(r"(?i)(basic\s+)(?!\[REDACTED)[A-Za-z0-9+/]{12,}={0,2}"), 1),
     # name=value / name: value -> redact to the END OF THE LINE. Over-redaction is fine; parsing quotes isn't worth the risk.
     # Skipped only when the whole rest of the line is already a single placeholder.
-    ("secret_value", re.compile(rf"(?im)({_ASSIGN})(?![ \t]*\[REDACTED_[A-Z_]{{1,30}}\][ \t]*$)[^\r\n]+"), 1),
-    ("email", re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}\b"), 0),
+    ("secret_value", re.compile(rf"(?im)({_ASSIGN})(?!\s{{0,200}}\[REDACTED_[A-Z_]{{1,30}}\][ \t]*$)[^\r\n]+"), 1),
+    ("email", re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}\b"), 0),
     ("phone", re.compile(r"(?<![\w-])(?:\+?1[ .-]?)?\(?\d{3}\)?[ .-]\d{3}[ .-]\d{4}(?![\w-])"), 0),
 ]
 
@@ -43,7 +45,7 @@ SECOND_PASS: list[tuple[str, re.Pattern]] = [
     ("github_token", re.compile(r"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]*")),
     ("slack_token", re.compile(r"xox[abprs]-[A-Za-z0-9-]*")),
     ("jwt", re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*")),
-    ("email", re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}\.[A-Za-z0-9.-]{1,253}")),
+    ("email", re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}\.[A-Za-z0-9.-]{1,253}")),
 ]
 
 # Detection only (may match just a prefix or a marker). Safe ids (req_, org-, proj_, file-) never match.
@@ -56,10 +58,10 @@ BACKSTOP: list[tuple[str, re.Pattern]] = [
     ("private_key", re.compile(r"PRIVATE KEY")),
     ("bearer", re.compile(r"(?i)bearer\s+(?!\[REDACTED)[A-Za-z0-9._~+/=-]{12,}")),
     ("basic_auth", re.compile(r"(?i)\bbasic\s+(?!\[REDACTED)[A-Za-z0-9+/]{12,}")),
-    ("url_userinfo", re.compile(r"(?i)(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,20}:[\\/]{1,5}(?!\[REDACTED)[^/\s@]{0,256}:[^/\s@]{1,256}@")),
+    ("url_userinfo", re.compile(r":[\\/]{1,5}(?!\[REDACTED)[^/\s@]{0,256}:[^/\s@]{1,2048}@")),
     # On a secret assignment line, anything but one lone placeholder counts as a leak.
-    ("secret_value", re.compile(rf"(?im){_ASSIGN}(?![ \t]*\[REDACTED_[A-Z_]{{1,30}}\][ \t]*$)[^\s]")),
-    ("email", re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}\.[A-Za-z0-9.-]{1,253}")),
+    ("secret_value", re.compile(rf"(?im){_ASSIGN}(?!\s{{0,200}}\[REDACTED_[A-Z_]{{1,30}}\][ \t]*$)[^\s]")),
+    ("email", re.compile(r"[A-Za-z0-9._%+-]@[A-Za-z0-9-]{1,63}\.")),
 ]
 
 
@@ -77,8 +79,10 @@ def _apply(text: str, counts: dict[str, int], kind: str, pat: re.Pattern, keep: 
 # Exempt only a WHOLE token shaped like an OpenAI object id, never anything that merely starts with a prefix.
 SAFE_ID = re.compile(r"(?:req|proj|asst|thread|run|batch|vs|msg|call|resp)_[A-Za-z0-9]{8,64}"
                      r"|(?:org|file|chatcmpl)-[A-Za-z0-9]{8,64}")
-# '=' and '/' split tokens, so "name=VALUE" or "path/VALUE" has its value judged on its own.
-TOKENISH = re.compile(r"[A-Za-z0-9_+-]{32,}")
+# The wide token (base64 '/', '+', '=' included, e.g. 40-char AWS secret keys) is judged as a whole.
+TOKENISH = re.compile(r"[A-Za-z0-9_+/=-]{32,}")
+# A '/'- or '='-separated piece that is a full object id or a plain lowercase path word is benign.
+BENIGN_PART = re.compile(r"[a-z0-9_.-]*")
 
 
 def _high_entropy(text: str, counts: dict[str, int]) -> str:
@@ -86,7 +90,10 @@ def _high_entropy(text: str, counts: dict[str, int]) -> str:
     (key bodies, unknown vendor tokens). Known OpenAI object ids are kept for debugging."""
     def sub(m: re.Match) -> str:
         tok = m.group(0)
-        if SAFE_ID.fullmatch(tok) or not (re.search(r"[A-Z]", tok) and re.search(r"[a-z]", tok) and re.search(r"\d", tok)):
+        if not (re.search(r"[A-Z]", tok) and re.search(r"[a-z]", tok) and re.search(r"\d", tok)):
+            return tok
+        # Kept only when EVERY piece is a full object id or a plain path word (e.g. /v1/files/file-AbC12345).
+        if all(SAFE_ID.fullmatch(p) or BENIGN_PART.fullmatch(p) for p in re.split(r"[/=]", tok)):
             return tok
         counts["high_entropy"] = counts.get("high_entropy", 0) + 1
         return "[REDACTED_HIGH_ENTROPY]"

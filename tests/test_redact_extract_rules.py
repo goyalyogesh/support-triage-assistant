@@ -181,7 +181,7 @@ def test_regexes_stay_fast_on_max_size_adversarial_input(unit):
         pass
     _extract(text)
     grounding.URL.findall(text)
-    grounding.BARE_HOST.findall(text)
+    grounding.bare_hosts(text)
     assert time.perf_counter() - start < 2.0
 
 
@@ -208,3 +208,35 @@ def test_secret_name_variants_still_redacted(line):
     out, _ = redact(line)
     assert out.endswith("[REDACTED_SECRET_VALUE]")
     assert not find_secrets(out)
+
+
+def test_aws_secret_key_with_slash_is_redacted():
+    out, _ = redact("aws key wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY1 here")
+    assert "bPxRfiCY" not in out and "wJalrXUtn" not in out
+
+
+def test_api_paths_with_object_ids_are_kept():
+    text = "GET /v1/files/file-AbC123xyZ987654321 failed"
+    assert redact(text) == (text, {})
+
+
+@pytest.mark.parametrize("text", ["password:\n  hunter2value", "token" + " " * 60 + "= abcd1234",
+                                  'SecretString: "abc"', "secretValue=abc", "secrets: abc"])
+def test_secret_values_on_next_line_wide_alignment_and_joined_names(text):
+    out, _ = redact(text)
+    assert not any(v in out for v in ("hunter2value", "abcd1234", '"abc"', "=abc", ": abc"))
+
+
+@pytest.mark.parametrize("text", ["-xhttp://user:pass1@proxy:8080", "1https://user:pass1@host"])
+def test_url_userinfo_after_glued_scheme(text):
+    out, _ = redact(text)
+    assert "pass1" not in out
+
+
+def test_long_email_local_part_fails_closed_or_redacts():
+    text = "mail " + "a" * 80 + "@example.com"
+    try:
+        out, _ = redact(text)
+    except RedactionError:
+        return
+    assert "@example.com" not in out

@@ -233,5 +233,17 @@ def test_links_and_hosts_without_word_boundaries_are_caught(reply):
 
 @pytest.mark.parametrize("text", ["访问evil.com获取", "see _evil.com_ now", "→evil.com←", "go to evil.com."])
 def test_bare_domain_found_next_to_non_ascii_or_underscore(text):
-    from triage.grounding import BARE_HOST
-    assert "evil.com" in BARE_HOST.findall(text)
+    from triage.grounding import bare_hosts
+    assert "evil.com" in bare_hosts(text)
+
+
+@pytest.mark.parametrize("text", ["see " + "a" * 64 + ".evil.com", "go " + "a." * 12 + "evil.com", "visit www.evil"])
+def test_bare_domain_has_no_length_or_label_limit(text):
+    from triage.grounding import bare_hosts
+    assert bare_hosts(text)
+
+
+@pytest.mark.parametrize("text", ["see -https:/evil.blog", "or 1.https:/evil.blog", "x-ftp://evil.blog"])
+def test_glued_scheme_is_still_a_link(text):
+    from triage.grounding import URL
+    assert URL.findall(text)
